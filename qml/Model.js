@@ -1,0 +1,237 @@
+// Pure helpers for the Omafx widget: parsing backend JSON, equalizer math and
+// quick EQ shapes. No QML types here so it runs under node for tests.
+
+var MAX_NAME_LEN = 128
+var MAX_LIST = 500
+var MIN_FREQ = 20
+var MAX_FREQ = 20000
+var GAIN_RANGE = 12
+
+function parseJson(text, fallback) {
+  try {
+    var value = JSON.parse(String(text || ""))
+    return value === null || value === undefined ? fallback : value
+  } catch (e) {
+    return fallback
+  }
+}
+
+function cleanName(value) {
+  var s = String(value === undefined || value === null ? "" : value)
+  return s.length > MAX_NAME_LEN ? s.slice(0, MAX_NAME_LEN) : s
+}
+
+function cleanList(list) {
+  if (!Array.isArray(list)) return []
+  var out = []
+  for (var i = 0; i < list.length && out.length < MAX_LIST; i++) {
+    if (typeof list[i] === "string" && list[i].length > 0 && list[i].length <= MAX_NAME_LEN) out.push(list[i])
+  }
+  return out
+}
+
+function parseStatus(text) {
+  var s = parseJson(text, {})
+  return {
+    installed: s.installed !== false,
+    running: s.running === true,
+    bypass: s.bypass === true,
+    output: cleanName(s.output),
+    input: cleanName(s.input)
+  }
+}
+
+function parseList(text) {
+  var l = parseJson(text, {})
+  return { output: cleanList(l.output), input: cleanList(l.input), shared: cleanList(l.shared) }
+}
+
+function parseError(text) {
+  var e = parseJson(text, {})
+  return typeof e.error === "string" ? cleanName(e.error) : ""
+}
+
+// Next/previous preset, cycling over favorites when there are any.
+function cyclePreset(presets, favorites, current, delta) {
+  var pool = []
+  var favs = Array.isArray(favorites) ? favorites : []
+  for (var i = 0; i < favs.length; i++) if (presets.indexOf(favs[i]) >= 0) pool.push(favs[i])
+  if (pool.length === 0) pool = presets.slice()
+  if (pool.length === 0) return ""
+  var idx = pool.indexOf(current)
+  if (idx < 0) return delta >= 0 ? pool[0] : pool[pool.length - 1]
+  return pool[(idx + (delta >= 0 ? 1 : -1) + pool.length) % pool.length]
+}
+
+function hasEqualizer(preset, type) {
+  return equalizerKey(pipelineOf(preset, type)) !== ""
+}
+
+function pipelineOf(preset, type) {
+  return preset && typeof preset === "object" && preset[type] && typeof preset[type] === "object" ? preset[type] : null
+}
+
+function equalizerKey(pipeline) {
+  if (!pipeline) return ""
+  var order = Array.isArray(pipeline.plugins_order) ? pipeline.plugins_order : []
+  for (var i = 0; i < order.length; i++) {
+    if (String(order[i]).indexOf("equalizer#") === 0 && pipeline[order[i]]) return order[i]
+  }
+  return ""
+}
+
+function num(value, fallback) {
+  var n = Number(value)
+  return isFinite(n) ? n : fallback
+}
+
+// Bands of the preset's first equalizer, left channel, in preset order: the
+// backend writes band i of an edit back over band i, so the order must hold.
+function readBands(preset, type) {
+  var p = pipelineOf(preset, type)
+  var key = equalizerKey(p)
+  if (!key) return []
+  var eq = p[key]
+  var side = eq.left && typeof eq.left === "object" ? eq.left : {}
+  var count = Math.min(32, Math.max(0, Math.floor(num(eq["num-bands"], 0))))
+  var bands = []
+  for (var i = 0; i < count; i++) {
+    var b = side["band" + i]
+    // A gap would shift later bands onto the wrong index when written back;
+    // leave such an equalizer to EasyEffects.
+    if (!b || typeof b !== "object") return []
+    bands.push({
+      type: String(b.type || "Bell"),
+      frequency: clamp(num(b.frequency, 1000), 10, 24000),
+      gain: clamp(num(b.gain, 0), -36, 36),
+      q: clamp(num(b.q, 1), 0.01, 100)
+    })
+  }
+  return bands
+}
+
+var EFFECT_NAMES = {
+  autogain: "Autogain", bass_enhancer: "Bass Enhancer", bass_loudness: "Bass Loudness",
+  compressor: "Compressor", convolver: "Convolver", crossfeed: "Crossfeed", crystalizer: "Crystalizer",
+  deepfilternet: "DeepFilterNet", deesser: "Deesser", delay: "Delay", echo_canceller: "Echo Canceller",
+  equalizer: "Equalizer", exciter: "Exciter", expander: "Expander", filter: "Filter", gate: "Gate",
+  level_meter: "Level Meter", limiter: "Limiter", loudness: "Loudness", maximizer: "Maximizer",
+  multiband_compressor: "Multiband Compressor", multiband_gate: "Multiband Gate", pitch: "Pitch",
+  reverb: "Reverb", rnnoise: "Noise Reduction", speex: "Speex", stereo_tools: "Stereo Tools",
+  voice_suppressor: "Voice Suppressor"
+}
+
+function effectBase(id) { return String(id).split("#")[0] }
+
+function effectLabel(id) {
+  var parts = String(id).split("#")
+  var base = EFFECT_NAMES[parts[0]] || parts[0].replace(/_/g, " ")
+  var n = parseInt(parts[1], 10)
+  return n > 0 ? base + " " + (n + 1) : base
+}
+
+function readEffects(preset, type) {
+  var p = pipelineOf(preset, type)
+  if (!p) return []
+  var order = Array.isArray(p.plugins_order) ? p.plugins_order : []
+  var out = []
+  for (var i = 0; i < order.length && out.length < 64; i++) {
+    var id = String(order[i])
+    if (!/^[a-z_]+#[0-9]+$/.test(id) || !p[id]) continue
+    out.push({ id: id, base: effectBase(id), label: effectLabel(id), enabled: p[id].bypass !== true })
+  }
+  return out
+}
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)) }
+
+// Log-frequency axis mapping, 20 Hz .. 20 kHz across [0, width].
+function freqToX(freq, width) {
+  var lo = Math.log(MIN_FREQ), hi = Math.log(MAX_FREQ)
+  return (Math.log(clamp(freq, MIN_FREQ, MAX_FREQ)) - lo) / (hi - lo) * width
+}
+
+function xToFreq(x, width) {
+  var lo = Math.log(MIN_FREQ), hi = Math.log(MAX_FREQ)
+  return Math.exp(lo + clamp(x / Math.max(1, width), 0, 1) * (hi - lo))
+}
+
+function gainToY(gain, height, range) {
+  var r = range || GAIN_RANGE
+  return (1 - (clamp(gain, -r, r) + r) / (2 * r)) * height
+}
+
+function yToGain(y, height, range) {
+  var r = range || GAIN_RANGE
+  return clamp((1 - y / Math.max(1, height)) * 2 * r - r, -r, r)
+}
+
+function roundGain(g) { return Math.round(g * 2) / 2 }
+
+// Approximate magnitude (dB) of a peaking band at frequency f: a Gaussian on
+// the log axis whose width follows Q. Good enough for a preview curve.
+function bandResponse(band, f) {
+  var octaves = Math.log(f / band.frequency) / Math.LN2
+  var width = 1 / Math.max(0.1, band.q)
+  return band.gain * Math.exp(-(octaves * octaves) / (2 * width * width * 0.5))
+}
+
+function responseAt(bands, f) {
+  var sum = 0
+  for (var i = 0; i < bands.length; i++) sum += bandResponse(bands[i], f)
+  return sum
+}
+
+// Quick shapes, applied to the existing bands so frequencies and Q are kept.
+var SHAPES = ["flat", "bass", "vocal", "treble", "loudness"]
+
+function shapeGain(shape, freq) {
+  var oct = Math.log(freq / 1000) / Math.LN2 // octaves from 1 kHz
+  switch (shape) {
+    case "bass": return freq <= 250 ? 6 * clamp((Math.log(250 / freq) / Math.LN2) / 2 + 0.5, 0, 1) : 0
+    case "vocal": return 4 * Math.exp(-Math.pow(Math.log(freq / 2500) / Math.LN2, 2) / 1.5) - (freq < 150 ? 2 : 0)
+    case "treble": return freq >= 4000 ? 5 * clamp((Math.log(freq / 4000) / Math.LN2) / 2 + 0.5, 0, 1) : 0
+    case "loudness": return 5 * Math.exp(-Math.pow(oct + 3.5, 2) / 2) + 4 * Math.exp(-Math.pow(oct - 3.3, 2) / 2)
+    default: return 0
+  }
+}
+
+function applyShape(bands, shape) {
+  return bands.map(function(b) {
+    return { type: b.type, frequency: b.frequency, gain: roundGain(shapeGain(shape, b.frequency)), q: b.q }
+  })
+}
+
+// Ten-band default for presets that have no equalizer yet.
+function defaultBands() {
+  var freqs = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+  return freqs.map(function(f) { return { frequency: f, gain: 0, q: 1.41 } })
+}
+
+function formatFrequency(freq, formatNumber) {
+  var fmt = formatNumber || function(v, d) { return Number(v).toFixed(d || 0) }
+  return freq >= 1000 ? fmt(freq / 1000, freq % 1000 === 0 ? 0 : 1) + "k" : fmt(Math.round(freq), 0)
+}
+
+function formatGain(gain, formatNumber) {
+  var fmt = formatNumber || function(v, d) { return Number(v).toFixed(d || 0) }
+  var g = roundGain(gain)
+  return (g > 0 ? "+" : "") + fmt(g, g % 1 === 0 ? 0 : 1)
+}
+
+if (typeof module !== "undefined") {
+  module.exports = {
+    parseJson: parseJson, parseStatus: parseStatus, parseList: parseList, parseError: parseError,
+    cyclePreset: cyclePreset, readBands: readBands, hasEqualizer: hasEqualizer, readEffects: readEffects, effectLabel: effectLabel,
+    freqToX: freqToX, xToFreq: xToFreq, gainToY: gainToY, yToGain: yToGain, roundGain: roundGain,
+    responseAt: responseAt, applyShape: applyShape, defaultBands: defaultBands, SHAPES: SHAPES,
+    formatFrequency: formatFrequency, formatGain: formatGain, cleanList: cleanList
+  }
+}
+
+// notify-send bodies may be rendered as markup by the notification daemon.
+function escapeMarkup(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+}
+
+if (typeof module !== "undefined") module.exports.escapeMarkup = escapeMarkup

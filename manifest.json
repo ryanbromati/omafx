@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "id": "ryanbromati.omafx",
+  "name": "Omafx",
+  "version": "0.1.0",
+  "author": "ryanbromati",
+  "license": "MIT",
+  "description": "EasyEffects in the Omarchy bar: switch presets, bypass effects, edit the equalizer, toggle effects and autoload presets per device",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "qml/Widget.qml"
+  },
+  "barWidget": {
+    "displayName": "Omafx",
+    "description": "EasyEffects presets, bypass and equalizer",
+    "category": "Audio",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "favorites": [],
+      "scrollAction": "Favorites",
+      "notifyOnChange": true,
+      "showPresetName": false
+    },
+    "schema": [
+      {
+        "key": "scrollAction",
+        "type": "enum",
+        "label": "Scrolling over the icon",
+        "options": ["Favorites", "All presets", "Nothing"],
+        "defaultValue": "Favorites",
+        "description": "Which output presets the mouse wheel steps through. Favorites falls back to all presets until you star some in the panel."
+      },
+      {
+        "key": "notifyOnChange",
+        "type": "boolean",
+        "label": "Notify when the preset changes",
+        "defaultValue": true,
+        "description": "A short notification when a preset is switched from the wheel or a keybinding, where the panel is not open to show it."
+      },
+      {
+        "key": "showPresetName",
+        "type": "boolean",
+        "label": "Show the preset name in the bar",
+        "defaultValue": false,
+        "description": "Writes the active output preset beside the icon. Off keeps the bar to a single icon."
+      }
+    ]
+  }
+}
