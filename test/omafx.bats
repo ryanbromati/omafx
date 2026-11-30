@@ -1,0 +1,227 @@
+#!/usr/bin/env bats
+
+bats_require_minimum_version 1.5.0
+
+setup() {
+  ROOT="$BATS_TEST_DIRNAME/.."
+  export OMAFX_DATA_DIR="$BATS_TEST_TMPDIR/data"
+  export OMAFX_STUB_STATE="$BATS_TEST_TMPDIR/state"
+  export OMAFX_EE_BIN="$BATS_TEST_DIRNAME/stubs/easyeffects"
+  export OMAFX_PACTL="$BATS_TEST_DIRNAME/stubs/pactl"
+  export OMAFX_PWMETA="$BATS_TEST_DIRNAME/stubs/pw-metadata"
+  export OMAFX_ASSUME_RUNNING=1
+  cp -r "$BATS_TEST_DIRNAME/fixtures" "$OMAFX_DATA_DIR"
+  printf 'bypass=2\n' > "$OMAFX_STUB_STATE"
+  omafx() { "$ROOT/bin/omafx" "$@"; }
+}
+
+@test "list returns both pipelines and names shared by them" {
+  run omafx list
+  [ "$status" -eq 0 ]
+  [ "$(jq -c .output <<<"$output")" = '["<img src=x>","Music"]' ]
+  [ "$(jq -c .input <<<"$output")" = '["Music","Voice"]' ]
+  [ "$(jq -c .shared <<<"$output")" = '["Music"]' ]
+}
+
+@test "list ignores .bak files and symlinks" {
+  touch "$OMAFX_DATA_DIR/output/Music.json.bak"
+  ln -s /etc/passwd "$OMAFX_DATA_DIR/output/evil.json"
+  run omafx list
+  [ "$(jq -c .output <<<"$output")" = '["<img src=x>","Music"]' ]
+}
+
+@test "status maps bypass 2 to effects active" {
+  run omafx status
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '{installed, running, bypass}' <<<"$output")" = '{"installed":true,"running":true,"bypass":false}' ]
+}
+
+@test "status when EasyEffects is not running" {
+  OMAFX_ASSUME_RUNNING=0 run omafx status
+  [ "$(jq -c '{running, bypass}' <<<"$output")" = '{"running":false,"bypass":null}' ]
+}
+
+@test "load passes the name and reports it" {
+  run omafx load input Voice
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .input <<<"$output")" = "Voice" ]
+}
+
+@test "markup-shaped preset names round-trip as plain data" {
+  run omafx load output '<img src=x>'
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .output <<<"$output")" = "<img src=x>" ]
+}
+
+@test "unsafe names are rejected before reaching the CLI" {
+  for name in ../etc/passwd -l --quit .hidden "a/b" ""; do
+    run omafx load output "$name"
+    [ "$status" -ne 0 ]
+  done
+  ! grep -q -- "-l " "$OMAFX_STUB_STATE.log" 2>/dev/null
+}
+
+@test "missing preset and bad type fail" {
+  run omafx load output Nope
+  [ "$status" -ne 0 ]
+  run omafx load sideways Music
+  [ "$status" -ne 0 ]
+}
+
+@test "bypass on, off and toggle" {
+  run omafx bypass on
+  [ "$(jq .bypass <<<"$output")" = true ]
+  run omafx bypass toggle
+  [ "$(jq .bypass <<<"$output")" = false ]
+  run omafx bypass maybe
+  [ "$status" -ne 0 ]
+}
+
+@test "set-eq writes both channels, keeps band fields and a backup" {
+  run omafx set-eq output Music '[{"frequency":60,"gain":3},{"frequency":250,"gain":-1.5,"q":0.7}]'
+  [ "$status" -eq 0 ]
+  eq=$(jq -c '.output["equalizer#0"]' "$OMAFX_DATA_DIR/output/Music.json")
+  [ "$(jq '."num-bands"' <<<"$eq")" = 2 ]
+  [ "$(jq -c '[.left[] | .gain]' <<<"$eq")" = '[3,-1.5]' ]
+  [ "$(jq -c '[.right[] | .gain]' <<<"$eq")" = '[3,-1.5]' ]
+  [ "$(jq -r '.left.band0.type' <<<"$eq")" = "Bell" ]
+  [ "$(jq '.left.band1.q' <<<"$eq")" = 0.7 ]
+  [ -f "$OMAFX_DATA_DIR/output/Music.json.bak" ]
+}
+
+@test "set-eq reloads the preset only when it is the active one" {
+  omafx set-eq output Music '[{"frequency":60,"gain":1}]' >/dev/null
+  ! grep -q "^-l Music" "$OMAFX_STUB_STATE.log" 2>/dev/null
+  omafx load output Music >/dev/null
+  : > "$OMAFX_STUB_STATE.log"
+  omafx set-eq output Music '[{"frequency":60,"gain":2}]' >/dev/null
+  grep -q "^-l Music" "$OMAFX_STUB_STATE.log"
+}
+
+@test "set-eq adds an equalizer to a preset without one" {
+  run omafx set-eq input Voice '[{"frequency":1000,"gain":2}]'
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.input.plugins_order' "$OMAFX_DATA_DIR/input/Voice.json")" = '["rnnoise#0","equalizer#0"]' ]
+}
+
+@test "set-eq rejects out-of-range or malformed bands" {
+  for bands in '[]' '[{"frequency":5,"gain":0}]' '[{"frequency":100,"gain":99}]' '{"a":1}' 'nope'; do
+    run omafx set-eq output Music "$bands"
+    [ "$status" -ne 0 ]
+  done
+}
+
+@test "set-effect toggles a plugin's bypass flag" {
+  run omafx set-effect input Voice 'rnnoise#0' off
+  [ "$(jq '.input["rnnoise#0"].bypass' <<<"$output")" = true ]
+  run omafx set-effect input Voice 'rnnoise#0' on
+  [ "$(jq '.input["rnnoise#0"].bypass' <<<"$output")" = false ]
+  run omafx set-effect input Voice 'compressor#0' on
+  [ "$status" -ne 0 ]
+  run omafx set-effect input Voice 'x;rm' on
+  [ "$status" -ne 0 ]
+}
+
+@test "save-as copies and refuses to overwrite" {
+  run omafx save-as output Music "Music 2"
+  [ "$status" -eq 0 ]
+  [ -f "$OMAFX_DATA_DIR/output/Music 2.json" ]
+  run omafx save-as output Music "Music 2"
+  [ "$status" -ne 0 ]
+}
+
+@test "device reports node name and active route description" {
+  run omafx device output
+  [ "$(jq -c . <<<"$output")" = '{"name":"alsa_output.usb-Fake.analog-stereo","description":"Fake DAC","route":"Analog/Line Out"}' ]
+}
+
+@test "autoload set writes the EasyEffects file format, clear removes it" {
+  run omafx autoload set output Music
+  [ "$status" -eq 0 ]
+  file="$OMAFX_DATA_DIR/autoload/output/alsa_output.usb-Fake.analog-stereo:Analog_Line Out.json"
+  [ -f "$file" ]
+  [ "$(jq -c . "$file")" = '{"device":"alsa_output.usb-Fake.analog-stereo","device-description":"Fake DAC","device-profile":"Analog/Line Out","preset-name":"Music"}' ]
+  [ "$(jq -r '.[0].preset' <<<"$output")" = "Music" ]
+  run omafx autoload clear output
+  [ ! -f "$file" ]
+  [ "$output" = "[]" ]
+}
+
+@test "create makes a loadable preset with a flat 10-band equalizer" {
+  run omafx create output "Fresh"
+  [ "$status" -eq 0 ]
+  file="$OMAFX_DATA_DIR/output/Fresh.json"
+  [ "$(jq -c '.output.plugins_order' "$file")" = '["equalizer#0"]' ]
+  [ "$(jq '.output["equalizer#0"]."num-bands"' "$file")" = 10 ]
+  [ "$(jq '[.output["equalizer#0"].left[] | .gain] | add' "$file")" = 0 ]
+  run omafx create output "Fresh"
+  [ "$status" -ne 0 ]
+}
+
+@test "status makes no more than two EasyEffects calls" {
+  : > "$OMAFX_STUB_STATE.log"
+  omafx status >/dev/null
+  [ "$(wc -l < "$OMAFX_STUB_STATE.log")" -le 2 ]
+}
+
+@test "the .bak keeps the preset as it was before the first edit" {
+  original=$(cat "$OMAFX_DATA_DIR/output/Music.json")
+  omafx set-eq output Music '[{"frequency":60,"gain":1}]' >/dev/null
+  omafx set-eq output Music '[{"frequency":60,"gain":2}]' >/dev/null
+  [ "$(cat "$OMAFX_DATA_DIR/output/Music.json.bak")" = "$original" ]
+}
+
+@test "set-eq keeps band order and filter types of out-of-order presets" {
+  jq -n '{output: {plugins_order: ["equalizer#0"], "equalizer#0": {"num-bands": 2, "split-channels": false,
+    left:  {band0: {frequency: 8000, gain: 2, q: 0.7, type: "Hi-shelf"}, band1: {frequency: 80, gain: 4, q: 0.7, type: "Lo-shelf"}},
+    right: {band0: {frequency: 8000, gain: 2, q: 0.7, type: "Hi-shelf"}, band1: {frequency: 80, gain: 4, q: 0.7, type: "Lo-shelf"}}}}}' \
+    > "$OMAFX_DATA_DIR/output/Shelves.json"
+  run omafx set-eq output Shelves '[{"frequency":8000,"gain":0,"q":0.7},{"frequency":80,"gain":6,"q":0.7}]'
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.output["equalizer#0"].left | [.band0.type, .band0.gain, .band1.type, .band1.gain]' "$OMAFX_DATA_DIR/output/Shelves.json")" = '["Hi-shelf",0,"Lo-shelf",6]' ]
+}
+
+@test "set-eq with split channels moves the right side by the same delta" {
+  jq -n '{output: {plugins_order: ["equalizer#0"], "equalizer#0": {"num-bands": 1, "split-channels": true,
+    left:  {band0: {frequency: 100, gain: 2, q: 1, type: "Bell"}},
+    right: {band0: {frequency: 120, gain: 5, q: 2, type: "Bell"}}}}}' > "$OMAFX_DATA_DIR/output/Split.json"
+  run omafx set-eq output Split '[{"frequency":100,"gain":3,"q":1}]'
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.output["equalizer#0"] | [.left.band0.gain, .right.band0.gain, .right.band0.frequency, .right.band0.q]' "$OMAFX_DATA_DIR/output/Split.json")" = '[3,6,120,2]' ]
+}
+
+@test "device looks past the EasyEffects virtual source to the configured mic" {
+  OMAFX_STUB_DEFAULT_SOURCE=easyeffects_source run omafx device input
+  [ "$(jq -c . <<<"$output")" = '{"name":"alsa_input.usb-Fake.mono","description":"Fake Mic","route":"Microphone"}' ]
+}
+
+@test "device is empty when the configured mic is unplugged" {
+  OMAFX_STUB_DEFAULT_SOURCE=easyeffects_source OMAFX_STUB_CONFIGURED=alsa_input.gone run omafx device input
+  [ "$(jq -r .name <<<"$output")" = "" ]
+  run omafx autoload set input Voice
+  [ "$status" -eq 0 ]
+  OMAFX_STUB_DEFAULT_SOURCE=easyeffects_source OMAFX_STUB_CONFIGURED=alsa_input.gone run omafx autoload set input Voice
+  [ "$status" -ne 0 ]
+}
+
+@test "create and save-as refuse a name used by the other pipeline" {
+  run omafx create input "<img src=x>"
+  [ "$status" -ne 0 ]
+  run omafx save-as output Music Voice
+  [ "$status" -ne 0 ]
+}
+
+@test "read of a missing preset prints exactly one JSON error" {
+  run --separate-stderr omafx read output Nope
+  [ "$status" -ne 0 ]
+  [ "$(wc -l <<<"$stderr")" -eq 1 ]
+  [ "$(jq -r .error <<<"$stderr")" = "preset not found: output/Nope" ]
+}
+
+@test "writes keep the preset file mode" {
+  chmod 0644 "$OMAFX_DATA_DIR/output/Music.json"
+  omafx set-eq output Music '[{"frequency":60,"gain":1}]' >/dev/null
+  [ "$(stat -c %a "$OMAFX_DATA_DIR/output/Music.json")" = 644 ]
+  omafx create output Brand >/dev/null
+  [ "$(stat -c %a "$OMAFX_DATA_DIR/output/Brand.json")" = 644 ]
+}

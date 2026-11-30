@@ -1,0 +1,17 @@
+#!/bin/bash
+# Fake EasyEffects CLI: state lives in $OMAFX_STUB_STATE.
+state=${OMAFX_STUB_STATE:?}
+touch "$state"
+get() { sed -n "s/^$1=//p" "$state" | tail -1; }
+set_() { grep -v "^$1=" "$state" > "$state.tmp" || true; echo "$1=$2" >> "$state.tmp"; mv "$state.tmp" "$state"; }
+echo "$*" >> "$state.log"
+case $1 in
+  --version) echo "easyeffects 8.3.0" ;;
+  -b) case $2 in 1|2) set_ bypass "$2" ;; 3) echo "${OMAFX_STUB_BYPASS:-$(get bypass)}" ;; esac ;;
+  --bypass-toggle) if [[ $(get bypass) == 1 ]]; then set_ bypass 2; else set_ bypass 1; fi ;;
+  -l) d=$OMAFX_DATA_DIR
+      [[ -f $d/output/$2.json ]] && set_ output "$2"
+      [[ -f $d/input/$2.json ]] && set_ input "$2" ;;
+  -s) printf 'input: %s\n\noutput: %s\n\n' "$(get input)" "$(get output)" ;;
+esac
+exit 0

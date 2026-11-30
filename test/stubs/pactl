@@ -1,0 +1,7 @@
+#!/bin/bash
+case "$*" in
+  get-default-sink) echo "alsa_output.usb-Fake.analog-stereo" ;;
+  get-default-source) echo "${OMAFX_STUB_DEFAULT_SOURCE:-alsa_input.usb-Fake.mono}" ;;
+  "-f json list sinks") echo '[{"name":"alsa_output.usb-Fake.analog-stereo","description":"Fake DAC","active_port":"analog-output","ports":[{"name":"analog-output","description":"Analog/Line Out"}]}]' ;;
+  "-f json list sources") echo '[{"name":"easyeffects_source","description":"Easy Effects Source","ports":[]},{"name":"alsa_input.usb-Fake.mono","description":"Fake Mic","active_port":"analog-input","ports":[{"name":"analog-input","description":"Microphone"}]}]' ;;
+esac

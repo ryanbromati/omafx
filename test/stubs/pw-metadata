@@ -1,0 +1,3 @@
+#!/bin/bash
+echo 'Found "default" metadata 40'
+echo "update: id:0 key:'$2' value:'{\"name\":\"${OMAFX_STUB_CONFIGURED:-alsa_input.usb-Fake.mono}\"}' type:'Spa:String:JSON'"
