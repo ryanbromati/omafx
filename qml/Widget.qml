@@ -36,7 +36,13 @@ Panel {
   // ---------- Panel state ----------
   property string tab: "output"
   readonly property var tabPresets: presets[tab] || []
-  readonly property string tabLoaded: tab === "output" ? loadedOutput : loadedInput
+  // EasyEffects keeps reporting a preset as loaded after its file is deleted;
+  // only a preset that still exists counts, so delete, save-as, autoload and
+  // the EQ never act on a missing file.
+  readonly property string tabLoaded: {
+    var name = tab === "output" ? loadedOutput : loadedInput
+    return tabPresets.indexOf(name) >= 0 ? name : ""
+  }
   property var presetData: null
   readonly property var bands: Model.readBands(presetData, tab)
   readonly property var effects: Model.readEffects(presetData, tab)
