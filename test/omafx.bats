@@ -225,3 +225,11 @@ setup() {
   omafx create output Brand >/dev/null
   [ "$(stat -c %a "$OMAFX_DATA_DIR/output/Brand.json")" = 644 ]
 }
+
+@test "create leaves no backup; the first edit backs up the flat preset" {
+  omafx create output Flat >/dev/null
+  [ ! -e "$OMAFX_DATA_DIR/output/Flat.json.bak" ]
+  omafx set-eq output Flat '[{"frequency":60,"gain":3}]' >/dev/null
+  [ "$(jq '.output["equalizer#0"]."num-bands"' "$OMAFX_DATA_DIR/output/Flat.json.bak")" = 10 ]
+  [ "$(jq '[.output["equalizer#0"].right[] | .gain] | add' "$OMAFX_DATA_DIR/output/Flat.json.bak")" = 0 ]
+}

@@ -258,8 +258,18 @@ cmd_create() {
   check_free_name "$1" "$2"
   dst=$(preset_path "$1" "$2")
   mkdir -p "$DATA_DIR/$1"
-  jq -n --arg t "$1" '{($t): {blocklist: [], plugins_order: []}}' | atomic_write "$dst"
-  cmd_set_eq "$1" "$2" "$(jq -cn '[32,64,125,250,500,1000,2000,4000,8000,16000] | map({frequency: ., gain: 0, q: 1.41})')" >/dev/null
+  # Written whole in one go: a new file gets no .bak, so the first edit backs
+  # up the flat preset rather than an empty skeleton.
+  jq -n --arg t "$1" '
+    ([32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+      | to_entries
+      | map({key: "band\(.key)", value: {frequency: .value, gain: 0, q: 1.41, type: "Bell",
+                                        mode: "RLC (BT)", slope: "x1", mute: false, solo: false}})
+      | from_entries) as $bands
+    | {($t): {blocklist: [], plugins_order: ["equalizer#0"],
+              "equalizer#0": {bypass: false, "input-gain": 0, "output-gain": 0, mode: "IIR",
+                              "num-bands": 10, "split-channels": false, left: $bands, right: $bands}}}' \
+    | atomic_write "$dst"
   cmd_list
 }
 
