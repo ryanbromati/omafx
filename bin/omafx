@@ -1,0 +1,356 @@
+#!/bin/bash
+# omafx: JSON backend for the Omafx Omarchy shell plugin.
+# Wraps the EasyEffects CLI and preset files so the QML side only parses JSON.
+# Every command prints one JSON document on stdout; errors go to stderr as
+# {"error": "..."} with a non-zero exit code.
+
+set -euo pipefail
+export LC_ALL=C
+
+EE_BIN=${OMAFX_EE_BIN:-easyeffects}
+PACTL_BIN=${OMAFX_PACTL:-pactl}
+PWMETA_BIN=${OMAFX_PWMETA:-pw-metadata}
+DATA_DIR=${OMAFX_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/easyeffects}
+MAX_PRESET_BYTES=1048576
+MAX_NAME_LEN=128
+
+die() {
+  jq -cn --arg e "$*" '{error: $e}' >&2
+  exit 1
+}
+
+usage() {
+  cat <<'USAGE'
+Usage: omafx <command> [args]
+
+  status                         installed, running, bypass, loaded presets
+  list                           output/input preset names
+  load <type> <name>             load a preset (type: output|input)
+  bypass <on|off|toggle|status>  global bypass (on = effects disabled)
+  read <type> <name>             print a preset's JSON
+  set-eq <type> <name> <json>    replace equalizer bands; json: [{"frequency","gain","q"},...]
+  set-effect <type> <name> <plugin> <on|off>
+                                 enable or disable one effect of the chain
+  save-as <type> <src> <dst>     copy a preset under a new name
+  create <type> <name>           new preset with a flat 10-band equalizer
+  device <type>                  current default device (for autoload)
+  autoload list <type>           autoload rules
+  autoload set <type> <name>     autoload <name> on the current default device
+  autoload clear <type>          remove the rule of the current default device
+  start                          start EasyEffects in service mode
+USAGE
+}
+
+check_type() {
+  [[ ${1:-} == output || ${1:-} == input ]] || die "invalid type '${1:-}' (expected output or input)"
+}
+
+# easyeffects -l loads every pipeline that has the name, so a new preset may
+# not take a name the other pipeline already uses.
+check_free_name() {
+  local type=$1 name=$2 other=input
+  [[ $type == input ]] && other=output
+  [[ ! -e $(preset_path "$type" "$name") ]] || die "preset already exists: $type/$name"
+  [[ ! -e $(preset_path "$other" "$name") ]] || die "an $other preset is already named '$name'"
+}
+
+# Preset names become file names and CLI arguments: refuse anything that
+# could escape the preset directory or be parsed as an option.
+check_name() {
+  local name=${1:-}
+  [[ -n $name ]] || die "empty preset name"
+  (( ${#name} <= MAX_NAME_LEN )) || die "preset name too long"
+  [[ $name != -* && $name != .* ]] || die "invalid preset name"
+  [[ $name != */* && $name != *\\* ]] || die "invalid preset name"
+  [[ $name != *[[:cntrl:]]* ]] || die "invalid preset name"
+}
+
+preset_path() {
+  printf '%s/%s/%s.json' "$DATA_DIR" "$1" "$2"
+}
+
+require_preset() {
+  local path
+  path=$(preset_path "$1" "$2")
+  [[ -f $path && ! -L $path ]] || die "preset not found: $1/$2"
+  (( $(stat -c %s "$path") <= MAX_PRESET_BYTES )) || die "preset too large: $1/$2"
+  printf '%s' "$path"
+}
+
+is_running() {
+  # OMAFX_ASSUME_RUNNING=1|0 overrides process detection (tests).
+  case ${OMAFX_ASSUME_RUNNING:-} in
+    1) return 0 ;;
+    0) return 1 ;;
+  esac
+  pgrep -u "$(id -u)" -x easyeffects >/dev/null 2>&1
+}
+
+require_running() {
+  is_running || die "EasyEffects is not running"
+}
+
+# Write via temp file + rename. The first overwrite keeps the file as it was
+# before Omafx touched it in <name>.json.bak; later writes leave that alone.
+atomic_write() {
+  local path=$1 tmp
+  tmp=$(mktemp "${path}.XXXXXX")
+  cat >"$tmp"
+  jq -e . "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; die "refusing to write invalid JSON"; }
+  # mktemp creates 0600; keep the original's mode, or the usual 0644.
+  if [[ -f $path ]]; then chmod --reference="$path" "$tmp"; else chmod 0644 "$tmp"; fi
+  [[ -f $path && ! -e ${path}.bak ]] && cp -p "$path" "${path}.bak"
+  mv -f "$tmp" "$path"
+}
+
+loaded_preset() {
+  "$EE_BIN" -s 2>/dev/null | sed -n "s/^$1: *//p" | head -1
+}
+
+reload_if_active() {
+  local type=$1 name=$2
+  is_running || return 0
+  [[ $(loaded_preset "$type") == "$name" ]] && "$EE_BIN" -l "$name" >/dev/null 2>&1
+  return 0
+}
+
+list_names() {
+  local dir="$DATA_DIR/$1" f name
+  [[ -d $dir ]] || return 0
+  for f in "$dir"/*.json; do
+    [[ -f $f && ! -L $f ]] || continue
+    name=$(basename "$f" .json)
+    (( ${#name} <= MAX_NAME_LEN )) || continue
+    printf '%s\n' "$name"
+  done | sort -f
+}
+
+# Polled by every bar, so keep it to two EasyEffects calls while running and
+# none while stopped.
+cmd_status() {
+  local installed=false running=false bypass=null output="" input="" loaded
+  command -v "$EE_BIN" >/dev/null 2>&1 && installed=true
+  if is_running; then
+    running=true
+    case $("$EE_BIN" -b 3 2>/dev/null | tr -d '[:space:]') in
+      1) bypass=true ;;
+      2) bypass=false ;;
+    esac
+    loaded=$("$EE_BIN" -s 2>/dev/null || true)
+    output=$(sed -n 's/^output: *//p' <<<"$loaded" | head -1)
+    input=$(sed -n 's/^input: *//p' <<<"$loaded" | head -1)
+  fi
+  jq -cn --argjson installed "$installed" --argjson running "$running" --argjson bypass "$bypass" \
+    --arg output "$output" --arg input "$input" \
+    '{installed: $installed, running: $running, bypass: $bypass, output: $output, input: $input}'
+}
+
+cmd_list() {
+  jq -cn --rawfile o <(list_names output) --rawfile i <(list_names input) \
+    '{output: ($o | split("\n") | map(select(length > 0))),
+      input: ($i | split("\n") | map(select(length > 0)))}
+     | .shared = ([.output[]] - ([.output[]] - [.input[]]))'
+}
+
+cmd_load() {
+  check_type "${1:-}"; check_name "${2:-}"
+  require_preset "$1" "$2" >/dev/null
+  require_running
+  "$EE_BIN" -l "$2" >/dev/null 2>&1 || die "easyeffects failed to load '$2'"
+  cmd_status
+}
+
+cmd_bypass() {
+  local state
+  case ${1:-status} in
+    status) cmd_status; return ;;
+    on) state=1 ;;
+    off) state=2 ;;
+    toggle)
+      require_running
+      "$EE_BIN" --bypass-toggle >/dev/null 2>&1 || die "bypass toggle failed"
+      cmd_status; return ;;
+    *) die "invalid bypass state '${1}'" ;;
+  esac
+  require_running
+  "$EE_BIN" -b "$state" >/dev/null 2>&1 || die "bypass change failed"
+  cmd_status
+}
+
+cmd_read() {
+  check_type "${1:-}"; check_name "${2:-}"
+  local path
+  path=$(require_preset "$1" "$2")
+  jq -c . "$path" 2>/dev/null || die "invalid preset JSON: $1/$2"
+}
+
+cmd_set_eq() {
+  check_type "${1:-}"; check_name "${2:-}"
+  local type=$1 name=$2 bands=${3:-} path
+  path=$(require_preset "$type" "$name")
+  (( ${#bands} <= 16384 )) || die "band list too large"
+  jq -e 'type == "array" and length > 0 and length <= 32
+         and all(.[]; (.frequency | type == "number" and . >= 10 and . <= 24000)
+                    and (.gain | type == "number" and . >= -36 and . <= 36)
+                    and ((.q // 1) | type == "number" and . > 0 and . <= 100))' \
+    <<<"$bands" >/dev/null 2>&1 || die "invalid band list"
+  jq --arg t "$type" --argjson bands "$bands" '
+    def band_obj($old):
+      ($old // {type: "Bell", mode: "RLC (BT)", slope: "x1", mute: false, solo: false});
+    def clampgain: if . > 36 then 36 elif . < -36 then -36 else . end;
+    # Band i of the list replaces band i of the preset, so callers must keep
+    # the preset order. The left channel takes the values as given.
+    def left_side($eq):
+      reduce range(0; $bands | length) as $i ({};
+        . + {("band\($i)"): (band_obj($eq.left["band\($i)"]) + {
+          frequency: $bands[$i].frequency,
+          gain: $bands[$i].gain,
+          q: ($bands[$i].q // ($eq.left["band\($i)"].q // 1))})});
+    # With split channels the right side keeps its own frequency and Q and
+    # gets the same gain change as the left, so its offsets survive.
+    def right_side($eq):
+      if ($eq["split-channels"] == true) then
+        reduce range(0; $bands | length) as $i ({};
+          ($eq.left["band\($i)"]) as $l | ($eq.right["band\($i)"]) as $r |
+          . + {("band\($i)"): (if ($l != null and $r != null) then
+                 $r + {gain: (($r.gain // 0) + $bands[$i].gain - ($l.gain // 0) | clampgain)}
+               else
+                 band_obj($r) + {frequency: $bands[$i].frequency, gain: $bands[$i].gain, q: ($bands[$i].q // 1)}
+               end)})
+      else left_side($eq) end;
+    .[$t] as $p
+    | ($p.plugins_order // []) as $order
+    | (($order | map(select(startswith("equalizer#"))) | first) // "equalizer#0") as $key
+    | ($p[$key] // {bypass: false, "input-gain": 0, "output-gain": 0, mode: "IIR", "split-channels": false}) as $eq
+    | .[$t][$key] = ($eq + {"num-bands": ($bands | length), left: left_side($eq), right: right_side($eq)})
+    | if ($order | index($key)) then . else .[$t].plugins_order = ($order + [$key]) end
+  ' "$path" | atomic_write "$path"
+  reload_if_active "$type" "$name"
+  cmd_read "$type" "$name"
+}
+
+cmd_set_effect() {
+  check_type "${1:-}"; check_name "${2:-}"
+  local type=$1 name=$2 plugin=${3:-} state=${4:-} path bypass
+  [[ $plugin =~ ^[a-z_]+#[0-9]+$ ]] || die "invalid effect id '$plugin'"
+  case $state in on) bypass=false ;; off) bypass=true ;; *) die "invalid effect state '$state'" ;; esac
+  path=$(require_preset "$type" "$name")
+  jq -e --arg t "$type" --arg p "$plugin" '.[$t][$p] | type == "object"' "$path" >/dev/null 2>&1 \
+    || die "effect not in preset: $plugin"
+  jq --arg t "$type" --arg p "$plugin" --argjson b "$bypass" '.[$t][$p].bypass = $b' "$path" | atomic_write "$path"
+  reload_if_active "$type" "$name"
+  cmd_read "$type" "$name"
+}
+
+cmd_save_as() {
+  check_type "${1:-}"; check_name "${2:-}"; check_name "${3:-}"
+  local src dst
+  src=$(require_preset "$1" "$2")
+  check_free_name "$1" "$3"
+  dst=$(preset_path "$1" "$3")
+  atomic_write "$dst" <"$src"
+  cmd_list
+}
+
+cmd_create() {
+  check_type "${1:-}"; check_name "${2:-}"
+  local dst
+  check_free_name "$1" "$2"
+  dst=$(preset_path "$1" "$2")
+  mkdir -p "$DATA_DIR/$1"
+  jq -n --arg t "$1" '{($t): {blocklist: [], plugins_order: []}}' | atomic_write "$dst"
+  cmd_set_eq "$1" "$2" "$(jq -cn '[32,64,125,250,500,1000,2000,4000,8000,16000] | map({frequency: ., gain: 0, q: 1.41})')" >/dev/null
+  cmd_list
+}
+
+# The default sink/source as EasyEffects names it in autoload files:
+# node name plus the active route (port) description. EasyEffects can make
+# its own virtual device the default; the real device is then the one the
+# user configured, kept in PipeWire's default metadata.
+cmd_device() {
+  check_type "${1:-}"
+  local kind default key
+  if [[ $1 == output ]]; then
+    kind=sinks; key=default.configured.audio.sink; default=$("$PACTL_BIN" get-default-sink)
+  else
+    kind=sources; key=default.configured.audio.source; default=$("$PACTL_BIN" get-default-source)
+  fi
+  if [[ $default == easyeffects_* ]]; then
+    default=$("$PWMETA_BIN" 0 "$key" 2>/dev/null | sed -n "s/.*value:'\(.*\)' type:.*/\1/p" | jq -r '.name // empty' 2>/dev/null || true)
+  fi
+  "$PACTL_BIN" -f json list "$kind" | jq -c --arg n "$default" '
+    [.[] | select(.name == $n)] | first // {} |
+    . as $d |
+    {name: (.name // ""), description: (.description // ""),
+     route: (([.ports[]? | select(.name == $d.active_port) | .description] | first) // "")}'
+}
+
+autoload_file() {
+  local name=${2//\//_} route=${3//\//_}
+  printf '%s/autoload/%s/%s:%s.json' "$DATA_DIR" "$1" "$name" "$route"
+}
+
+cmd_autoload() {
+  local action=${1:-list}; shift || true
+  check_type "${1:-}"
+  local type=$1 dir="$DATA_DIR/autoload/$1" dev name route file
+  case $action in
+    list)
+      shopt -s nullglob
+      local files=("$dir"/*.json)
+      if (( ${#files[@]} == 0 )); then echo '[]'; return; fi
+      jq -cs 'map({device: (.device // ""), description: (."device-description" // ""),
+                   route: (."device-profile" // ""), preset: (."preset-name" // "")})' "${files[@]}"
+      ;;
+    set|clear)
+      dev=$(cmd_device "$type")
+      name=$(jq -r .name <<<"$dev"); route=$(jq -r .route <<<"$dev")
+      [[ -n $name && -n $route ]] || die "no default $type device with an active route"
+      file=$(autoload_file "$type" "$name" "$route")
+      if [[ $action == clear ]]; then
+        rm -f "$file"
+      else
+        check_name "${2:-}"; require_preset "$type" "$2" >/dev/null
+        mkdir -p "$dir"
+        jq -n --argjson d "$dev" --arg p "$2" \
+          '{device: $d.name, "device-description": $d.description, "device-profile": $d.route, "preset-name": $p}' \
+          | atomic_write "$file"
+      fi
+      cmd_autoload list "$type"
+      ;;
+    *) die "invalid autoload action '$action'" ;;
+  esac
+}
+
+cmd_start() {
+  command -v "$EE_BIN" >/dev/null 2>&1 || die "EasyEffects is not installed"
+  if ! is_running; then
+    setsid "$EE_BIN" --service-mode -w >/dev/null 2>&1 < /dev/null &
+
+    for _ in 1 2 3 4 5 6 7 8 9 10; do is_running && "$EE_BIN" -b 3 >/dev/null 2>&1 && break; sleep 0.5; done
+  fi
+  cmd_status
+}
+
+main() {
+  command -v jq >/dev/null 2>&1 || { echo '{"error":"jq is required"}' >&2; exit 1; }
+  local cmd=${1:-}; shift || true
+  case $cmd in
+    status) cmd_status ;;
+    list) cmd_list ;;
+    load) cmd_load "$@" ;;
+    bypass) cmd_bypass "$@" ;;
+    read) cmd_read "$@" ;;
+    set-eq) cmd_set_eq "$@" ;;
+    set-effect) cmd_set_effect "$@" ;;
+    save-as) cmd_save_as "$@" ;;
+    create) cmd_create "$@" ;;
+    device) cmd_device "$@" ;;
+    autoload) cmd_autoload "$@" ;;
+    start) cmd_start ;;
+    -h|--help|help|"") usage ;;
+    *) die "unknown command '$cmd'" ;;
+  esac
+}
+
+main "$@"
