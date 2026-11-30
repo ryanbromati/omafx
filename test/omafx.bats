@@ -9,6 +9,7 @@ setup() {
   export OMAFX_EE_BIN="$BATS_TEST_DIRNAME/stubs/easyeffects"
   export OMAFX_PACTL="$BATS_TEST_DIRNAME/stubs/pactl"
   export OMAFX_PWMETA="$BATS_TEST_DIRNAME/stubs/pw-metadata"
+  export OMAFX_TRASH=none
   export OMAFX_ASSUME_RUNNING=1
   cp -r "$BATS_TEST_DIRNAME/fixtures" "$OMAFX_DATA_DIR"
   printf 'bypass=2\n' > "$OMAFX_STUB_STATE"
@@ -232,4 +233,48 @@ setup() {
   omafx set-eq output Flat '[{"frequency":60,"gain":3}]' >/dev/null
   [ "$(jq '.output["equalizer#0"]."num-bands"' "$OMAFX_DATA_DIR/output/Flat.json.bak")" = 10 ]
   [ "$(jq '[.output["equalizer#0"].right[] | .gain] | add' "$OMAFX_DATA_DIR/output/Flat.json.bak")" = 0 ]
+}
+
+@test "delete removes the preset, its backup and only its autoload rules" {
+  omafx set-eq output Music '[{"frequency":60,"gain":1}]' >/dev/null
+  omafx autoload set output Music >/dev/null
+  mkdir -p "$OMAFX_DATA_DIR/autoload/input"
+  jq -n '{device: "x", "device-profile": "y", "preset-name": "Music"}' > "$OMAFX_DATA_DIR/autoload/input/x:y.json"
+  run omafx delete output Music
+  [ "$status" -eq 0 ]
+  [ ! -e "$OMAFX_DATA_DIR/output/Music.json" ]
+  [ ! -e "$OMAFX_DATA_DIR/output/Music.json.bak" ]
+  [ "$(jq -c .output <<<"$output")" = '["<img src=x>"]' ]
+  [ "$(omafx autoload list output)" = "[]" ]
+  [ -f "$OMAFX_DATA_DIR/autoload/input/x:y.json" ]
+  [ -f "$OMAFX_DATA_DIR/input/Music.json" ]
+}
+
+@test "delete validates names and refuses missing presets" {
+  run omafx delete output Nope
+  [ "$status" -ne 0 ]
+  run omafx delete output ../input/Voice
+  [ "$status" -ne 0 ]
+  [ -f "$OMAFX_DATA_DIR/input/Voice.json" ]
+}
+
+@test "delete uses the trash when one is available" {
+  cat > "$BATS_TEST_TMPDIR/fake-gio" <<'STUB'
+#!/bin/bash
+[[ $1 == trash && $2 == -- ]] || exit 1
+mkdir -p "$TRASHED_DIR" && mv -- "$3" "$TRASHED_DIR/"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/fake-gio"
+  OMAFX_TRASH="$BATS_TEST_TMPDIR/fake-gio" TRASHED_DIR="$BATS_TEST_TMPDIR/trash" run omafx delete input Voice
+  [ "$status" -eq 0 ]
+  [ -f "$BATS_TEST_TMPDIR/trash/Voice.json" ]
+}
+
+@test "a trash that fails stops the delete instead of removing the file" {
+  printf '#!/bin/bash\nexit 1\n' > "$BATS_TEST_TMPDIR/broken-gio"
+  chmod +x "$BATS_TEST_TMPDIR/broken-gio"
+  OMAFX_TRASH="$BATS_TEST_TMPDIR/broken-gio" run --separate-stderr omafx delete input Voice
+  [ "$status" -ne 0 ]
+  [ "$(jq -r .error <<<"$stderr")" = "could not move to the trash: Voice.json" ]
+  [ -f "$OMAFX_DATA_DIR/input/Voice.json" ]
 }

@@ -10,6 +10,8 @@ export LC_ALL=C
 EE_BIN=${OMAFX_EE_BIN:-easyeffects}
 PACTL_BIN=${OMAFX_PACTL:-pactl}
 PWMETA_BIN=${OMAFX_PWMETA:-pw-metadata}
+# OMAFX_TRASH=none disables the trash (tests); deletes then remove files.
+TRASH_BIN=${OMAFX_TRASH:-gio}
 DATA_DIR=${OMAFX_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/easyeffects}
 MAX_PRESET_BYTES=1048576
 MAX_NAME_LEN=128
@@ -33,6 +35,8 @@ Usage: omafx <command> [args]
                                  enable or disable one effect of the chain
   save-as <type> <src> <dst>     copy a preset under a new name
   create <type> <name>           new preset with a flat 10-band equalizer
+  delete <type> <name>           move a preset (and its .bak) to the trash and
+                                 drop the autoload rules that point at it
   device <type>                  current default device (for autoload)
   autoload list <type>           autoload rules
   autoload set <type> <name>     autoload <name> on the current default device
@@ -273,6 +277,34 @@ cmd_create() {
   cmd_list
 }
 
+# Moves to the desktop trash so a mistaken delete can be undone. Files are
+# removed outright only when there is no trash tool at all; a trash that
+# exists but fails stops the delete instead of losing the file.
+trash_file() {
+  [[ -e $1 ]] || return 0
+  if [[ $TRASH_BIN != none ]] && command -v "$TRASH_BIN" >/dev/null 2>&1; then
+    "$TRASH_BIN" trash -- "$1" 2>/dev/null || die "could not move to the trash: $(basename -- "$1")"
+    return 0
+  fi
+  rm -f -- "$1" 2>/dev/null || die "could not delete: $(basename -- "$1")"
+}
+
+cmd_delete() {
+  check_type "${1:-}"; check_name "${2:-}"
+  local type=$1 name=$2 path rule
+  path=$(require_preset "$type" "$name")
+  trash_file "$path"
+  trash_file "${path}.bak"
+  shopt -s nullglob
+  for rule in "$(autoload_dir "$type")"/*.json; do
+    [[ -f $rule && ! -L $rule ]] || continue
+    if [[ $(jq -r '."preset-name" // empty' "$rule" 2>/dev/null) == "$name" ]]; then
+      rm -f -- "$rule" 2>/dev/null || die "could not remove autoload rule: $(basename -- "$rule")"
+    fi
+  done
+  cmd_list
+}
+
 # The default sink/source as EasyEffects names it in autoload files:
 # node name plus the active route (port) description. EasyEffects can make
 # its own virtual device the default; the real device is then the one the
@@ -295,15 +327,20 @@ cmd_device() {
      route: (([.ports[]? | select(.name == $d.active_port) | .description] | first) // "")}'
 }
 
+autoload_dir() {
+  printf '%s/autoload/%s' "$DATA_DIR" "$1"
+}
+
 autoload_file() {
   local name=${2//\//_} route=${3//\//_}
-  printf '%s/autoload/%s/%s:%s.json' "$DATA_DIR" "$1" "$name" "$route"
+  printf '%s/%s:%s.json' "$(autoload_dir "$1")" "$name" "$route"
 }
 
 cmd_autoload() {
   local action=${1:-list}; shift || true
   check_type "${1:-}"
-  local type=$1 dir="$DATA_DIR/autoload/$1" dev name route file
+  local type=$1 dir dev name route file
+  dir=$(autoload_dir "$1")
   case $action in
     list)
       shopt -s nullglob
@@ -355,6 +392,7 @@ main() {
     set-effect) cmd_set_effect "$@" ;;
     save-as) cmd_save_as "$@" ;;
     create) cmd_create "$@" ;;
+    delete) cmd_delete "$@" ;;
     device) cmd_device "$@" ;;
     autoload) cmd_autoload "$@" ;;
     start) cmd_start ;;
