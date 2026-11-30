@@ -34,7 +34,7 @@ presets are one click away, without opening the EasyEffects window.
 | NFR02 | Safe with untrusted text | Every text sink is `Text.PlainText` (Omarchy's own components included); notification bodies are markup-escaped; preset names are validated and passed as arguments, never through a shell; preset files are size-capped; no network access |
 | NFR03 | Never lose a user's preset | Atomic writes (temp file + rename); the first edit keeps the original as `.bak` and it is never overwritten; split-channel presets keep their right-channel offsets; band order and filter types are preserved |
 | NFR04 | Native look that follows the theme | Only `qs.Ui` components, `bar.foreground` and `Commons.Color`; the EQ canvas repaints when theme colours change; motion via the kit |
-| NFR05 | Translated | Own catalogs through `Commons.Translations` (`en`, `pt-BR`), live language switching, numbers through `I18n.formatNumber` |
+| NFR05 | Consistent strings | English strings in one catalog (`i18n/en.json`) through `Commons.Translations`; numbers through `I18n.formatNumber` |
 | NFR06 | Compatible and honest about EasyEffects | Uses the CLI under `LC_ALL=C`; lists presets from disk so it works while EasyEffects is stopped; never reads `~/.config/easyeffects/db` (only written on quit) |
 | NFR07 | Tested | `bats` for the backend with stubbed `easyeffects`, `pactl` and `pw-metadata`; `node --test` for the pure model; `shellcheck`; `omarchy plugin validate` |
 | NFR08 | Publishable | MIT licence, README with screenshot, `preview.png`, valid manifest with settings schema |
@@ -47,7 +47,7 @@ qml/Widget.qml           Panel root: bar icon, KeyboardPanel, IPC, state, action
 qml/EqCurve.qml          equalizer curve and draggable band handles (Canvas)
 qml/Model.js             pure parsing, EQ math and shapes (runs under node for tests)
 bin/omafx                JSON backend over the EasyEffects CLI and preset files
-i18n/{en,pt-BR}.json     strings
+i18n/en.json             strings
 test/                    bats + node tests, stubs and fixtures
 ```
 

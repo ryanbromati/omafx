@@ -23,7 +23,7 @@ Requirements, design and roadmap: [docs/SPEC.md](docs/SPEC.md).
 - **Autoload per device**: link the loaded preset to the current headphones/speakers/mic using
   EasyEffects' own autoload, so it switches by itself when the device changes.
 - **Start EasyEffects** in the background from the panel when it is not running.
-- Keybindings through IPC; English and Brazilian Portuguese.
+- Keybindings through IPC; English interface.
 
 ## Requirements
 
