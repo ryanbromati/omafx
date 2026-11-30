@@ -57,6 +57,9 @@ Panel {
   }
   property int cursor: -1
   property string namingMode: ""   // "" | "create" | "saveAs"
+  property string deleteTarget: "" // preset awaiting delete confirmation
+  // No name prompt or delete confirmation is open.
+  readonly property bool idle: namingMode === "" && deleteTarget === ""
   // An EQ edit waiting to be written, bound to the preset it was made on so
   // a tab or preset switch inside the debounce window cannot redirect it.
   property var pendingEdit: null
@@ -143,6 +146,7 @@ Panel {
 
   // ---------- Actions ----------
   function loadPreset(name, announce) {
+    root.deleteTarget = ""
     if (!name || name === root.tabLoaded && !announce) return
     act(["load", root.tab, name], function(code) {
       if (code === 0 && announce) notify(strings.t("presetChanged").arg(name))
@@ -233,6 +237,27 @@ Panel {
     act(args, function(code) { if (code === 0) root.act(["load", root.tab, name]) })
   }
 
+  function askDelete(name) {
+    if (!name) return
+    root.namingMode = ""
+    root.deleteTarget = name
+  }
+
+  function confirmDelete() {
+    var name = root.deleteTarget
+    var tab = root.tab
+    root.deleteTarget = ""
+    if (!name) return
+    act(["delete", tab, name], function(code) {
+      if (code !== 0) return
+      if (tab === "output" && root.favorites.indexOf(name) >= 0) root.toggleFavorite(name)
+      // Rows shift after a delete; park the cursor rather than land on a
+      // different preset.
+      root.cursor = -1
+      if (tab === root.tab && name === root.tabLoaded) root.presetData = null
+    })
+  }
+
   function notify(message) {
     if (!root.notifyOnChange || root.opened) return
     Quickshell.execDetached(["notify-send", "-a", "Omafx", "-t", "1500", "-h", "string:x-canonical-private-synchronous:omafx",
@@ -245,11 +270,19 @@ Panel {
     root.tab = next
     root.presetData = null
     root.cursor = -1
-    root.namingMode = ""
+    resetModes()
     refresh()
   }
 
+  function resetModes() {
+    root.namingMode = ""
+    root.deleteTarget = ""
+  }
+
   function moveCursor(dx, dy) {
+    // Moving away from the preset being confirmed cancels the confirmation,
+    // so Enter never deletes something other than what the cursor shows.
+    root.deleteTarget = ""
     if (dx !== 0) { switchTab(dx > 0 ? "input" : "output"); return }
     var n = root.tabPresets.length
     if (n === 0) return
@@ -280,7 +313,7 @@ Panel {
     if (opened) {
       root.tab = "output"
       root.cursor = -1
-      root.namingMode = ""
+      resetModes()
       refresh()
     }
   }
@@ -337,8 +370,15 @@ Panel {
       implicitHeight: column.implicitHeight
       blocked: root.namingMode !== ""
       onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
-      onActivateRequested: if (root.cursor >= 0) root.loadPreset(root.tabPresets[root.cursor])
-      onCloseRequested: root.close()
+      onActivateRequested: {
+        if (root.deleteTarget !== "") root.confirmDelete()
+        else if (root.cursor >= 0) root.loadPreset(root.tabPresets[root.cursor])
+      }
+      onCloseRequested: {
+        if (root.deleteTarget !== "") root.deleteTarget = ""
+        else root.close()
+      }
+      onDeleteRequested: if (root.cursor >= 0) root.askDelete(root.tabPresets[root.cursor])
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
         if (t === "b") root.toggleBypass()
@@ -548,7 +588,7 @@ Panel {
             spacing: Style.space(6)
 
             Button {
-              visible: root.namingMode === ""
+              visible: root.idle
               text: strings.t("createPreset")
               iconText: "\u{F0415}"
               foreground: root.bar.foreground
@@ -557,13 +597,23 @@ Panel {
               onClicked: { root.namingMode = "create"; nameField.text = ""; nameField.forceActiveFocus() }
             }
             Button {
-              visible: root.namingMode === "" && root.tabLoaded !== ""
+              visible: root.idle && root.tabLoaded !== ""
               text: strings.t("saveAs")
               iconText: "\u{F0193}"
               foreground: root.bar.foreground
               fontFamily: root.bar.fontFamily
               fontSize: Style.font.bodySmall
               onClicked: { root.namingMode = "saveAs"; nameField.text = root.tabLoaded + " 2"; nameField.forceActiveFocus(); nameField.selectAll() }
+            }
+            Button {
+              visible: root.idle && root.tabLoaded !== ""
+              text: strings.t("delete")
+              iconText: "\u{F0A7A}"
+              tooltipText: strings.t("deleteHint")
+              foreground: root.bar.foreground
+              fontFamily: root.bar.fontFamily
+              fontSize: Style.font.bodySmall
+              onClicked: root.askDelete(root.tabLoaded)
             }
             TextField {
               id: nameField
@@ -595,6 +645,45 @@ Panel {
               fontFamily: root.bar.fontFamily
               fontSize: Style.font.bodySmall
               onClicked: root.namingMode = ""
+            }
+          }
+
+          // Delete confirmation, inline so it reads with the list above.
+          Item {
+            visible: root.deleteTarget !== ""
+            width: parent.width
+            implicitHeight: Math.max(deleteQuestion.implicitHeight, deleteButtons.implicitHeight)
+
+            PlainText {
+              id: deleteQuestion
+              text: strings.t("deleteConfirm").arg(root.deleteTarget)
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+              anchors.left: parent.left
+              anchors.right: deleteButtons.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+            }
+            Row {
+              id: deleteButtons
+              spacing: Style.space(6)
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              Button {
+                text: strings.t("delete")
+                bordered: true
+                foreground: root.bar.urgent
+                fontFamily: root.bar.fontFamily
+                fontSize: Style.font.bodySmall
+                onClicked: root.confirmDelete()
+              }
+              Button {
+                text: strings.t("cancel")
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                fontSize: Style.font.bodySmall
+                onClicked: root.deleteTarget = ""
+              }
             }
           }
 

@@ -24,6 +24,7 @@ presets are one click away, without opening the EasyEffects window.
 | FR11 | Settings: wheel behaviour, notifications, preset name in the bar (Omarchy's settings UI from the manifest schema); favorites from the panel | Done |
 | FR12 | IPC for keybindings: `toggle`, `next`, `prev`, `set <name>`, `bypassToggle` | Done |
 | FR13 | Create a preset and "Save as" a copy from the panel | Done |
+| FR14 | Delete a preset with inline confirmation (button, `Delete`/`x`); moves it and its `.bak` to the trash, drops its autoload rules and favorite | Done |
 
 ## Non-functional requirements
 
@@ -68,6 +69,7 @@ errors print `{"error": …}` on stderr with a non-zero exit.
 | `set-eq <type> <name> <json>` | write equalizer bands, reload if active |
 | `set-effect <type> <name> <id> on\|off` | enable or disable one effect |
 | `create <type> <name>` / `save-as <type> <src> <dst>` | new preset / copy |
+| `delete <type> <name>` | move preset and backup to the trash, remove its autoload rules |
 | `device <type>` | current real device (node name, description, route) |
 | `autoload list\|set\|clear <type> [name]` | EasyEffects autoload files |
 | `start` | start EasyEffects in service mode |

@@ -36,5 +36,8 @@
   "none": "none",
   "presetChanged": "Preset: %1",
   "error": "Error: %1",
-  "eqUnsupported": "This equalizer has gaps in its bands; edit it in Easy Effects."
+  "eqUnsupported": "This equalizer has gaps in its bands; edit it in Easy Effects.",
+  "delete": "Delete",
+  "deleteHint": "Move the preset to the trash (Delete or x on the list)",
+  "deleteConfirm": "Delete \"%1\"? It goes to the trash."
 }

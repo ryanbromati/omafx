@@ -13,7 +13,8 @@ Requirements, design and roadmap: [docs/SPEC.md](docs/SPEC.md).
 
 - **Bar icon** showing whether effects are on, bypassed, or EasyEffects is stopped; tooltip with the
   loaded output and input presets.
-- **Presets** for output and input: click to load, star favorites, create a new preset or save a copy.
+- **Presets** for output and input: click to load, star favorites, create a new preset, save a copy,
+  or delete one (it goes to the trash, with its backup and autoload rules).
 - **Global bypass** switch (also middle-click on the icon).
 - **Equalizer curve**: drag a band to change its gain, wheel over it for 0.5 dB steps, double-click
   to reset it; quick shapes (Flat, Bass, Vocal, Treble, Loudness). Presets without an equalizer get
@@ -49,7 +50,8 @@ notifications, preset name in the bar) are in the widget's settings in Omarchy.
 | Wheel | Next / previous output preset (favorites first) |
 
 In the panel: `j`/`k` or arrows move through presets, `Enter` loads, `h`/`l` switch Output/Input,
-`f` stars the preset under the cursor, `b` toggles bypass, `Esc` closes.
+`f` stars the preset under the cursor, `Delete` or `x` asks to delete it (`Enter` confirms, `Esc`
+cancels), `b` toggles bypass, `Esc` closes.
 
 ### Keybindings
 

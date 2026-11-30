@@ -62,5 +62,8 @@
   "effect.rnnoise": "Redução de ruído",
   "effect.stereo_tools": "Ferramentas estéreo",
   "effect.voice_suppressor": "Supressor de voz",
-  "eqUnsupported": "Este equalizador tem bandas faltando; edite-o no Easy Effects."
+  "eqUnsupported": "Este equalizador tem bandas faltando; edite-o no Easy Effects.",
+  "delete": "Excluir",
+  "deleteHint": "Mover o preset para a lixeira (Delete ou x na lista)",
+  "deleteConfirm": "Excluir \"%1\"? Ele vai para a lixeira."
 }
