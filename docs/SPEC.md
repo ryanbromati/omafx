@@ -86,7 +86,7 @@ errors print `{"error": …}` on stderr with a non-zero exit.
 
 ## Roadmap
 
-Released as 0.1.0 with every requirement above. Ideas for later versions:
+Released as 0.1.x with every requirement above. Ideas for later versions:
 
 - Per-application presets (Spotify → "Music", Discord → "Voice") from PipeWire stream names.
 - Live level meter in the panel.
@@ -102,9 +102,8 @@ Released as 0.1.0 with every requirement above. Ideas for later versions:
 1. Accept GitHub's SSH host key once in a terminal (`ssh -T git@github.com`, compare the fingerprint
    with GitHub's published one), then push to `git@github.com:ryanbromati/omafx.git`. If the remote
    already has commits (README/LICENSE created on GitHub), fetch and rebase; never force-push.
-2. Tag the release (`v0.1.0`) and create a GitHub release.
-3. Retake `preview.png` in English with realistic preset names.
-4. Submit through the marketplace issue form:
+2. Tag the release (`v0.1.x`) and create a GitHub release.
+3. Submit through the marketplace issue form:
    https://github.com/omacom/omarchy-plugin-marketplace/issues/new?template=submit-plugin.yml
    (public repo, valid root `manifest.json`, README and licence; category and one to three tags;
    automated validation of the exact commit, then maintainer approval). Read the repository's
