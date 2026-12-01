@@ -11,7 +11,7 @@
   "input": "Input",
   "notRunning": "EasyEffects is not running",
   "notInstalled": "EasyEffects is not installed",
-  "installHint": "Install it with: omarchy pkg add easyeffects",
+  "installHint": "Install the easyeffects package to use Omafx.",
   "start": "Start",
   "openApp": "Open EasyEffects",
   "presets": "Presets",
