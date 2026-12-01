@@ -1,0 +1,13 @@
+alsa_output.usb-Fake.analog-stereo:playback_FL
+  |<- ee_soe_output_level:output_FL
+alsa_output.usb-Fake.analog-stereo:playback_FR
+  |<- ee_soe_output_level:output_FR
+alsa_input.usb-Fake.mono:capture_MONO
+  |-> ee_sie_equalizer:input_FL
+  |-> ee_sie_equalizer:input_FR
+Zen:output_FL
+  |-> easyeffects_sink:playback_FL
+easyeffects_sink:monitor_FL
+  |-> ee_soe_equalizer:input_FL
+easyeffects_source:input_FL
+  |<- ee_sie_output_level:output_FL

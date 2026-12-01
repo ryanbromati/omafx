@@ -1,0 +1,4 @@
+#!/bin/bash
+# Fake `pw-link -l`: prints $OMAFX_STUB_PWLINK (a file) when set, else nothing.
+[[ -n ${OMAFX_STUB_PWLINK:-} ]] && cat "$OMAFX_STUB_PWLINK"
+exit 0

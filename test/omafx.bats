@@ -9,8 +9,11 @@ setup() {
   export OMAFX_EE_BIN="$BATS_TEST_DIRNAME/stubs/easyeffects"
   export OMAFX_PACTL="$BATS_TEST_DIRNAME/stubs/pactl"
   export OMAFX_PWMETA="$BATS_TEST_DIRNAME/stubs/pw-metadata"
+  export OMAFX_PWLINK="$BATS_TEST_DIRNAME/stubs/pw-link"
   export OMAFX_TRASH=none
   export OMAFX_EE_SOCKET=none
+  export OMAFX_CACHE_DIR="$BATS_TEST_TMPDIR/cache"
+  export OMAFX_AUTOEQ_BASE="file://$BATS_TEST_DIRNAME/fixtures-autoeq"
   export OMAFX_ASSUME_RUNNING=1
   cp -r "$BATS_TEST_DIRNAME/fixtures" "$OMAFX_DATA_DIR"
   printf 'bypass=2\n' > "$OMAFX_STUB_STATE"
@@ -132,7 +135,7 @@ setup() {
 
 @test "device reports node name and active route description" {
   run omafx device output
-  [ "$(jq -c . <<<"$output")" = '{"name":"alsa_output.usb-Fake.analog-stereo","description":"Fake DAC","route":"Analog/Line Out"}' ]
+  [ "$(jq -c . <<<"$output")" = '{"name":"alsa_output.usb-Fake.analog-stereo","description":"Fake DAC","route":"Analog/Line Out","systemDefault":"alsa_output.usb-Fake.analog-stereo"}' ]
 }
 
 @test "autoload set writes the EasyEffects file format, clear removes it" {
@@ -192,7 +195,7 @@ setup() {
 
 @test "device looks past the EasyEffects virtual source to the configured mic" {
   OMAFX_STUB_DEFAULT_SOURCE=easyeffects_source run omafx device input
-  [ "$(jq -c . <<<"$output")" = '{"name":"alsa_input.usb-Fake.mono","description":"Fake Mic","route":"Microphone"}' ]
+  [ "$(jq -c 'del(.systemDefault)' <<<"$output")" = '{"name":"alsa_input.usb-Fake.mono","description":"Fake Mic","route":"Microphone"}' ]
 }
 
 @test "device is empty when the configured mic is unplugged" {
@@ -375,4 +378,128 @@ write_preset() { jq -n "$2" > "$BATS_TEST_TMPDIR/$1"; }
   run omafx import "$BATS_TEST_TMPDIR/Room.json"
   [ "$status" -eq 0 ]
   [ "$(jq -c '.imported[0].missingImpulses' <<<"$output")" = '["Lack"]' ]
+}
+
+@test "autoeq search matches every word, prefers trusted sources, skips unsafe paths" {
+  run omafx autoeq search test 600
+  [ "$status" -eq 0 ]
+  [ "$(jq -c 'map([.name, .source, .rig, .preset])' <<<"$output")" = '[["Test Phone 600","oratory1990","","Test Phone 600 (AutoEQ oratory1990)"],["Test Phone 600","crinacle","GRAS 43AG-7","Test Phone 600 (AutoEQ crinacle GRAS 43AG-7)"]]' ]
+  run omafx autoeq search sneaky
+  [ "$output" = "[]" ]
+  run omafx autoeq search ""
+  [ "$output" = "[]" ]
+}
+
+@test "autoeq apply builds an APO-mode equalizer preset from the correction" {
+  path=$(omafx autoeq search test 600 | jq -r '.[0].path')
+  run omafx autoeq apply "$path"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .preset <<<"$output")" = "Test Phone 600 (AutoEQ oratory1990)" ]
+  eq=$(jq -c '.output["equalizer#0"]' "$OMAFX_DATA_DIR/output/Test Phone 600 (AutoEQ oratory1990).json")
+  [ "$(jq '."input-gain"' <<<"$eq")" = "-6.3" ]
+  [ "$(jq -c '[.left[] | [.type, .frequency, .gain, .q, .mode]]' <<<"$eq")" = '[["Lo-shelf",105,6.5,0.70,"APO (DR)"],["Bell",125,-2.7,0.55,"APO (DR)"],["Hi-shelf",10000,-3.1,0.70,"APO (DR)"]]' ]
+  [ "$(jq -c '.right' <<<"$eq")" = "$(jq -c '.left' <<<"$eq")" ]
+  before=$(cat "$OMAFX_DATA_DIR/output/Test Phone 600 (AutoEQ oratory1990).json")
+  run omafx autoeq apply "$path"
+  [ "$(jq -c '[.preset, .existed]' <<<"$output")" = '["Test Phone 600 (AutoEQ oratory1990)",true]' ]
+  [ ! -e "$OMAFX_DATA_DIR/output/Test Phone 600 (AutoEQ oratory1990) 2.json" ]
+  [ "$(cat "$OMAFX_DATA_DIR/output/Test Phone 600 (AutoEQ oratory1990).json")" = "$before" ]
+}
+
+@test "autoeq apply only fetches paths listed in the index" {
+  run omafx autoeq apply "../../etc"
+  [ "$status" -ne 0 ]
+  run omafx autoeq apply "oratory1990/over-ear/Nope"
+  [ "$status" -ne 0 ]
+}
+
+@test "autoeq apply refuses a correction with no usable filters" {
+  run omafx autoeq apply "Rtings/over-ear/Empty%20Phone"
+  [ "$status" -ne 0 ]
+  [ ! -e "$OMAFX_DATA_DIR/output/Empty Phone (AutoEQ Rtings).json" ]
+}
+
+@test "autoeq uses a stale index when the download fails, and fails without one" {
+  omafx autoeq search test >/dev/null
+  touch -d "30 days ago" "$OMAFX_CACHE_DIR/autoeq-index-v2.json"
+  OMAFX_AUTOEQ_BASE="file:///nonexistent" run omafx autoeq search test
+  [ "$status" -eq 0 ]
+  [ "$(jq length <<<"$output")" -gt 0 ]
+  rm -rf "$OMAFX_CACHE_DIR"
+  OMAFX_AUTOEQ_BASE="file:///nonexistent" run omafx autoeq search test
+  [ "$status" -ne 0 ]
+}
+
+@test "device is empty when even the configured device is EasyEffects' own" {
+  OMAFX_STUB_DEFAULT_SOURCE=easyeffects_source OMAFX_STUB_CONFIGURED=easyeffects_source run omafx device input
+  [ "$(jq -r .name <<<"$output")" = "" ]
+}
+
+@test "device follows the hardware EasyEffects is linked to, not a virtual default" {
+  export OMAFX_STUB_PWLINK="$BATS_TEST_DIRNAME/fixtures-pwlink.txt"
+  OMAFX_STUB_DEFAULT_SINK=easyeffects_sink run omafx device output
+  [ "$(jq -r .name <<<"$output")" = "alsa_output.usb-Fake.analog-stereo" ]
+  [ "$(jq -r .systemDefault <<<"$output")" = "easyeffects_sink" ]
+  OMAFX_STUB_DEFAULT_SOURCE=easyeffects_source run omafx device input
+  [ "$(jq -r .name <<<"$output")" = "alsa_input.usb-Fake.mono" ]
+  [ "$(jq -r .systemDefault <<<"$output")" = "easyeffects_source" ]
+}
+
+@test "device use points the system default at the real device" {
+  export OMAFX_STUB_PWLINK="$BATS_TEST_DIRNAME/fixtures-pwlink.txt"
+  export OMAFX_STUB_PACTL_LOG="$BATS_TEST_TMPDIR/pactl.log"
+  OMAFX_STUB_DEFAULT_SINK=easyeffects_sink run omafx device use output
+  [ "$status" -eq 0 ]
+  grep -qx "set-default-sink alsa_output.usb-Fake.analog-stereo" "$OMAFX_STUB_PACTL_LOG"
+}
+
+@test "device use refuses when there is no real device" {
+  export OMAFX_STUB_PACTL_LOG="$BATS_TEST_TMPDIR/pactl.log"
+  OMAFX_STUB_DEFAULT_SOURCE=easyeffects_source OMAFX_STUB_CONFIGURED=easyeffects_source run omafx device use input
+  [ "$status" -ne 0 ]
+  [ ! -s "$OMAFX_STUB_PACTL_LOG" ]
+}
+
+@test "autoeq index keeps only allow-listed paths and bounds its fields" {
+  run omafx autoeq search sneaky
+  [ "$output" = "[]" ]
+  [ "$(jq '[.[] | select(.path | test("\\.\\."))] | length' "$OMAFX_CACHE_DIR/autoeq-index-v2.json")" = 0 ]
+  [ "$(jq '[.[] | select((.name | length) > 120)] | length' "$OMAFX_CACHE_DIR/autoeq-index-v2.json")" = 0 ]
+}
+
+@test "device ignores sink monitors feeding EasyEffects' input chain" {
+  printf '%s\n' "alsa_output.usb-Fake.analog-stereo:monitor_FL" "  |-> ee_sie_echo_canceller:probe_FL" \
+    "alsa_input.usb-Fake.mono:capture_MONO" "  |-> ee_sie_echo_canceller:input_FL" > "$BATS_TEST_TMPDIR/links.txt"
+  OMAFX_STUB_PWLINK="$BATS_TEST_TMPDIR/links.txt" run omafx device input
+  [ "$(jq -r .name <<<"$output")" = "alsa_input.usb-Fake.mono" ]
+}
+
+@test "rename moves the preset, its backup and its autoload rules" {
+  omafx set-eq output Music '[{"frequency":60,"gain":1}]' >/dev/null
+  omafx autoload set output Music >/dev/null
+  run omafx rename output Music "Music Loud"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c .output <<<"$output")" = '["<img src=x>","Music Loud"]' ]
+  [ -f "$OMAFX_DATA_DIR/output/Music Loud.json" ]
+  [ -f "$OMAFX_DATA_DIR/output/Music Loud.json.bak" ]
+  [ ! -e "$OMAFX_DATA_DIR/output/Music.json" ]
+  [ "$(omafx autoload list output | jq -r '.[0].preset')" = "Music Loud" ]
+  [ -f "$OMAFX_DATA_DIR/input/Music.json" ]
+}
+
+@test "rename reloads the loaded preset under its new name" {
+  omafx load output Music >/dev/null
+  : > "$OMAFX_STUB_STATE.log"
+  omafx rename output Music Tunes >/dev/null
+  grep -q "^-l Tunes" "$OMAFX_STUB_STATE.log"
+}
+
+@test "rename refuses taken, invalid or missing names" {
+  run omafx rename output Music "<img src=x>"
+  [ "$status" -ne 0 ]
+  run omafx rename output Music "../x"
+  [ "$status" -ne 0 ]
+  run omafx rename output Nope Other
+  [ "$status" -ne 0 ]
+  [ -f "$OMAFX_DATA_DIR/output/Music.json" ]
 }

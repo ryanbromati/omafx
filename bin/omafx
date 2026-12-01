@@ -10,6 +10,7 @@ export LC_ALL=C
 EE_BIN=${OMAFX_EE_BIN:-easyeffects}
 PACTL_BIN=${OMAFX_PACTL:-pactl}
 PWMETA_BIN=${OMAFX_PWMETA:-pw-metadata}
+PWLINK_BIN=${OMAFX_PWLINK:-pw-link}
 # OMAFX_TRASH=none disables the trash (tests); deletes then remove files.
 TRASH_BIN=${OMAFX_TRASH:-gio}
 DATA_DIR=${OMAFX_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/easyeffects}
@@ -17,6 +18,11 @@ DATA_DIR=${OMAFX_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/easyeffects}
 # one pipeline only. OMAFX_EE_SOCKET=none forces the CLI (tests).
 EE_SOCKET=${OMAFX_EE_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/EasyEffectsServer}
 MAX_PRESET_BYTES=1048576
+# AutoEQ headphone corrections (MIT, Jaakko Pasanen). Only this base URL is
+# ever fetched, and only when the user searches or applies a correction.
+AUTOEQ_BASE=${OMAFX_AUTOEQ_BASE:-https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results}
+CACHE_DIR=${OMAFX_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/omafx}
+AUTOEQ_INDEX_MAX_AGE=$((7 * 24 * 3600))
 # The local server accepts preset names of 1 to 100 characters.
 MAX_NAME_LEN=100
 
@@ -39,11 +45,17 @@ Usage: omafx <command> [args]
                                  enable or disable one effect of the chain
   save-as <type> <src> <dst>     copy a preset under a new name
   create <type> <name>           new preset with a flat 10-band equalizer
+  rename <type> <old> <new>      rename a preset, its .bak and its autoload rules
   delete <type> <name>           move a preset (and its .bak) to the trash and
                                  drop the autoload rules that point at it
   import <file>...               copy EasyEffects preset files in; the type comes
                                  from the file, the name from its file name
-  device <type>                  current default device (for autoload)
+  autoeq search <words>          find headphones in the AutoEQ index (cached a week)
+  autoeq apply <path>            create and load an output preset from the AutoEQ
+                                 correction at <path> (a path from search)
+  device <type>                  the device EasyEffects uses (for autoload), plus
+                                 the system default (systemDefault)
+  device use <type>              set the system default to that real device
   autoload list <type>           autoload rules
   autoload set <type> <name>     autoload <name> on the current default device
   autoload clear <type>          remove the rule of the current default device
@@ -303,6 +315,33 @@ cmd_create() {
   cmd_list
 }
 
+# Renames a preset with its .bak and the autoload rules that name it. The
+# loaded preset is reloaded under its new name so EasyEffects reports it.
+cmd_rename() {
+  check_type "${1:-}"; check_name "${2:-}"; check_name "${3:-}"
+  local type=$1 old=$2 new=$3 src dst rule tmp
+  [[ $old != "$new" ]] || { cmd_list; return; }
+  src=$(require_preset "$type" "$old")
+  check_free_name "$type" "$new"
+  dst=$(preset_path "$type" "$new")
+  mv -n -- "$src" "$dst" || die "could not rename '$old'"
+  [[ -e $dst ]] || die "could not rename '$old'"
+  if [[ -f ${src}.bak && ! -e ${dst}.bak ]]; then mv -n -- "${src}.bak" "${dst}.bak" || true; fi
+  shopt -s nullglob
+  for rule in "$(autoload_dir "$type")"/*.json; do
+    [[ -f $rule && ! -L $rule ]] || continue
+    [[ $(jq -r '."preset-name" // empty' "$rule" 2>/dev/null) == "$old" ]] || continue
+    tmp=$(mktemp "${rule}.XXXXXX")
+    if jq --arg n "$new" '."preset-name" = $n' "$rule" >"$tmp"; then
+      chmod --reference="$rule" "$tmp"; mv -f "$tmp" "$rule"
+    else
+      rm -f "$tmp"
+    fi
+  done
+  if is_running && [[ $(loaded_preset "$type") == "$old" ]]; then ee_load "$type" "$new" || true; fi
+  cmd_list
+}
+
 # Imports EasyEffects preset files. Each file must hold exactly one pipeline
 # ("output" or "input") as an object; that decides where it goes. Names come
 # from the file name and never overwrite: a taken name gets " 2", " 3", ...
@@ -347,6 +386,132 @@ cmd_import() {
   printf '%s\n' "${results[@]}" | jq -cs --argjson list "$(cmd_list)" '{imported: ., list: $list}'
 }
 
+# The preset name for one AutoEQ result, computed once here and stored in the
+# index so the panel and `autoeq apply` agree: headphone, source and rig (one
+# source can measure a headphone on several rigs), file-name safe, 90
+# characters at most (jq slices by character, never inside one).
+AUTOEQ_NAME_JQ='def preset_name:
+  (.name + " (AutoEQ " + .source + (if .rig != "" then " " + .rig else "" end) + ")")
+  | gsub("/"; "-")
+  | explode | map(select(. >= 32 and . != 127 and . != 92)) | implode  # control chars, backslash
+  | sub("^[.-]+"; "") | .[0:90];
+'
+
+# Downloads one AutoEQ file over HTTPS with a timeout and a size cap.
+autoeq_fetch() {
+  local url=$1 out=$2 max=$3 proto='=https'
+  [[ $AUTOEQ_BASE == file://* ]] && proto='=file'  # tests serve fixtures from disk
+  # No redirects: the source stays the fixed host.
+  curl --proto "$proto" --fail --silent --show-error \
+    --connect-timeout 10 --max-time 30 --max-filesize "$max" -o "$out" -- "$url" 2>/dev/null
+}
+
+# The AutoEQ index as a JSON array of {name, source, rig, path}, rebuilt from
+# results/INDEX.md when the cache is missing or a week old. A stale cache is
+# used when the download fails.
+autoeq_index() {
+  # Versioned: a cache built by an older Omafx lacks fields this one needs.
+  local json="$CACHE_DIR/autoeq-index-v2.json" md tmp age=$((AUTOEQ_INDEX_MAX_AGE + 1))
+  [[ -f $json ]] && age=$(( $(date +%s) - $(stat -c %Y "$json") ))
+  if (( age > AUTOEQ_INDEX_MAX_AGE )); then
+    mkdir -p "$CACHE_DIR"
+    md=$(mktemp "$CACHE_DIR/index.XXXXXX")
+    if autoeq_fetch "$AUTOEQ_BASE/INDEX.md" "$md" 4194304; then
+      tmp=$(mktemp "$CACHE_DIR/index-json.XXXXXX")
+      if jq -R -c -n "$AUTOEQ_NAME_JQ"'
+          [inputs
+           | capture("^- \\[(?<name>.+)\\]\\(\\./(?<path>.+)\\) by (?<source>.+?)(?: on (?<rig>.+))?$")?
+           | select((.path | length) <= 300
+                    and (.path | test("^[A-Za-z0-9%._()+,'"'"'&! -]+(/[A-Za-z0-9%._()+,'"'"'&! -]+)+$"))
+                    and (.path | ascii_downcase | test("\\.\\.|%2e|%2f|%5c|%00") | not))
+           | {name: .name[0:120], source: .source[0:60], rig: ((.rig // "")[0:60]), path}
+           | . + {preset: preset_name}]' <"$md" >"$tmp" && [[ $(jq length "$tmp") -gt 0 ]]; then
+        mv -f "$tmp" "$json"
+      else
+        rm -f "$tmp"
+      fi
+    fi
+    rm -f "$md"
+  fi
+  [[ -f $json ]] || die "could not download the AutoEQ index"
+  printf '%s' "$json"
+}
+
+cmd_autoeq() {
+  local action=${1:-}; shift || true
+  case $action in
+    search) autoeq_search "$@" ;;
+    apply) autoeq_apply "$@" ;;
+    *) die "invalid autoeq action '$action'" ;;
+  esac
+}
+
+autoeq_search() {
+  local query="$*" index
+  (( ${#query} <= 100 )) || die "search too long"
+  index=$(autoeq_index)
+  jq -c --arg q "$query" '
+    ($q | ascii_downcase | split(" ") | map(select(length > 0))) as $words
+    | if ($words | length) == 0 then [] else
+        [.[] | . as $e | ($e.name | ascii_downcase) as $n
+         | select(all($words[]; . as $w | $n | contains($w)))]
+        # AutoEQ ranks its measurement sources; prefer the ones it trusts most.
+        | sort_by([(.name | length), .name,
+                   ({"oratory1990": 0, "crinacle": 1, "Rtings": 2, "Innerfidelity": 3}[.source] // 9), .source])
+        | .[:30]
+      end' "$index"
+}
+
+# Turns an AutoEQ ParametricEQ.txt into a new output preset: peaking filters
+# become Bell bands, shelves become Lo-/Hi-shelf, all in EasyEffects' APO
+# filter mode so they match the published correction; the preamp becomes the
+# equalizer's input gain.
+autoeq_apply() {
+  local path=${1:-} index entry name source tmp preset
+  [[ -n $path ]] || die "no AutoEQ path"
+  index=$(autoeq_index)
+  entry=$(jq -c --arg p "$path" 'map(select(.path == $p)) | first // empty' "$index")
+  [[ -n $entry ]] || die "not in the AutoEQ index: $path"
+  source=$(jq -r .source <<<"$entry")
+  name=$(jq -r '.preset // empty' <<<"$entry")
+  [[ -n $name ]] || die "the AutoEQ index is outdated; search again"
+  check_name "$name"
+  # The same correction was applied before: load it rather than duplicate.
+  if [[ -e $(preset_path output "$name") ]]; then
+    is_running && ee_load output "$name"
+    jq -cn --arg p "$name" --arg s "$source" --argjson list "$(cmd_list)" '{preset: $p, source: $s, existed: true, list: $list}'
+    return
+  fi
+  mkdir -p "$CACHE_DIR"
+  tmp=$(mktemp "$CACHE_DIR/peq.XXXXXX")
+  if ! autoeq_fetch "$AUTOEQ_BASE/$path/${path##*/}%20ParametricEQ.txt" "$tmp" 65536; then
+    rm -f "$tmp"; die "could not download the AutoEQ correction: $(jq -r .name <<<"$entry")"
+  fi
+  preset=$(jq -R -n -c '
+    def num: tonumber? // null;
+    def clamp($lo; $hi): if . < $lo then $lo elif . > $hi then $hi else . end;
+    [inputs] as $lines
+    | ([$lines[] | capture("^Preamp: *(?<g>-?[0-9.]+) *dB")?.g | num] | first // 0) as $pre
+    | [$lines[]
+       | capture("^Filter +[0-9]+: +ON +(?<t>PK|LSC|HSC|LS|HS) +Fc +(?<f>[0-9.]+) +Hz +Gain +(?<g>-?[0-9.]+) +dB +Q +(?<q>[0-9.]+)")?
+       | {type: ({"PK": "Bell", "LSC": "Lo-shelf", "LS": "Lo-shelf", "HSC": "Hi-shelf", "HS": "Hi-shelf"}[.t]),
+          frequency: (.f | num | clamp(10; 24000)), gain: (.g | num | clamp(-36; 36)), q: (.q | num | clamp(0.01; 100))}
+       | select(.frequency != null and .gain != null and .q != null)][:32] as $filters
+    | if ($filters | length) == 0 then empty else
+        ($filters | to_entries | map({key: "band\(.key)", value: (.value + {mode: "APO (DR)", slope: "x1", mute: false, solo: false})})
+         | from_entries) as $bands
+        | {output: {blocklist: [], plugins_order: ["equalizer#0"],
+                    "equalizer#0": {bypass: false, "input-gain": ($pre | clamp(-36; 36)), "output-gain": 0, mode: "IIR",
+                                    "num-bands": ($filters | length), "split-channels": false, left: $bands, right: $bands}}}
+      end' <"$tmp")
+  rm -f "$tmp"
+  [[ -n $preset ]] || die "this AutoEQ correction has no usable filters"
+  mkdir -p "$DATA_DIR/output"
+  atomic_write "$(preset_path output "$name")" <<<"$preset"
+  is_running && ee_load output "$name"
+  jq -cn --arg p "$name" --arg s "$source" --argjson list "$(cmd_list)" '{preset: $p, source: $s, existed: false, list: $list}'
+}
+
 # Moves to the desktop trash so a mistaken delete can be undone. Files are
 # removed outright only when there is no trash tool at all; a trash that
 # exists but fails stops the delete instead of losing the file.
@@ -375,26 +540,71 @@ cmd_delete() {
   cmd_list
 }
 
-# The default sink/source as EasyEffects names it in autoload files:
-# node name plus the active route (port) description. EasyEffects can make
-# its own virtual device the default; the real device is then the one the
-# user configured, kept in PipeWire's default metadata.
+# The hardware device EasyEffects plays to (output) or records from (input),
+# read from the live PipeWire links: the sink fed by its last output node, or
+# the source feeding its input chain. Empty when EasyEffects is not running.
+ee_linked_device() {
+  local type=$1
+  # Headers are "<node>:<port>"; EasyEffects' own nodes and monitor ports
+  # (a sink's monitor can feed an input plugin) are never the device.
+  "$PWLINK_BIN" -l 2>/dev/null | awk -v type="$type" '
+    /^[^ \t]/ {
+      port = $0; sub(/^.*:/, "", port)
+      header = $0; sub(/:[^:]*$/, "", header)
+      skip = (header ~ /^(ee_|easyeffects_)/) || (port ~ /^monitor_/)
+      next
+    }
+    !skip && type == "output" && /\|<- ee_soe_output_level:/ { print header; exit }
+    !skip && type == "input" && /\|-> ee_sie_/ { print header; exit }
+  ' || true
+}
+
+# The device presets are tied to, as EasyEffects' autoload names it: node
+# name plus the active route (port) description. EasyEffects autoloads by the
+# device it actually uses, which is not the system default when the default
+# is its own virtual device, so the live links win. Without them (EasyEffects
+# stopped): the system default, then the one configured in PipeWire's
+# metadata, and never an easyeffects_* device. systemDefault reports what the
+# system itself points at, so the panel can flag a virtual default.
 cmd_device() {
+  if [[ ${1:-} == use ]]; then shift; device_use "$@"; return; fi
   check_type "${1:-}"
-  local kind default key
+  local kind key system name
   if [[ $1 == output ]]; then
-    kind=sinks; key=default.configured.audio.sink; default=$("$PACTL_BIN" get-default-sink)
+    kind=sinks; key=default.configured.audio.sink; system=$("$PACTL_BIN" get-default-sink 2>/dev/null || true)
   else
-    kind=sources; key=default.configured.audio.source; default=$("$PACTL_BIN" get-default-source)
+    kind=sources; key=default.configured.audio.source; system=$("$PACTL_BIN" get-default-source 2>/dev/null || true)
   fi
-  if [[ $default == easyeffects_* ]]; then
-    default=$("$PWMETA_BIN" 0 "$key" 2>/dev/null | sed -n "s/.*value:'\(.*\)' type:.*/\1/p" | jq -r '.name // empty' 2>/dev/null || true)
+  name=$(ee_linked_device "$1")
+  if [[ -z $name ]]; then
+    name=$system
+    if [[ $name == easyeffects_* ]]; then
+      name=$("$PWMETA_BIN" 0 "$key" 2>/dev/null | sed -n "s/.*value:'\(.*\)' type:.*/\1/p" | jq -r '.name // empty' 2>/dev/null || true)
+    fi
+    [[ $name == easyeffects_* ]] && name=""
   fi
-  "$PACTL_BIN" -f json list "$kind" | jq -c --arg n "$default" '
+  "$PACTL_BIN" -f json list "$kind" | jq -c --arg n "$name" --arg sys "$system" '
     [.[] | select(.name == $n)] | first // {} |
     . as $d |
     {name: (.name // ""), description: (.description // ""),
-     route: (([.ports[]? | select(.name == $d.active_port) | .description] | first) // "")}'
+     route: (([.ports[]? | select(.name == $d.active_port) | .description] | first) // ""),
+     systemDefault: $sys}'
+}
+
+# Points the system default back at the real device EasyEffects uses, for
+# when the default was set to EasyEffects' own virtual device.
+device_use() {
+  check_type "${1:-}"
+  local dev name
+  dev=$(cmd_device "$1")
+  name=$(jq -r .name <<<"$dev")
+  [[ -n $name && $name != easyeffects_* ]] || die "no real $1 device to use"
+  if [[ $1 == output ]]; then
+    "$PACTL_BIN" set-default-sink "$name" || die "could not set the default output"
+  else
+    "$PACTL_BIN" set-default-source "$name" || die "could not set the default input"
+  fi
+  cmd_device "$1"
 }
 
 autoload_dir() {
@@ -463,7 +673,9 @@ main() {
     save-as) cmd_save_as "$@" ;;
     create) cmd_create "$@" ;;
     delete) cmd_delete "$@" ;;
+    rename) cmd_rename "$@" ;;
     import) cmd_import "$@" ;;
+    autoeq) cmd_autoeq "$@" ;;
     device) cmd_device "$@" ;;
     autoload) cmd_autoload "$@" ;;
     start) cmd_start ;;
