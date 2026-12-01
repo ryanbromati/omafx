@@ -39,7 +39,6 @@ test("readBands keeps preset order so edits map back to the same band", () => {
     band0: { frequency: 8000, gain: 2, q: 0.7, type: "Hi-shelf" }, band1: { frequency: 80, gain: 4, q: 0.7, type: "Lo-shelf" } } } } }
   const bands = M.readBands(preset, "output")
   assert.deepEqual(bands.map(b => [b.frequency, b.type]), [[8000, "Hi-shelf"], [80, "Lo-shelf"]])
-  assert.deepEqual(M.applyShape(bands, "flat").map(b => b.type), ["Hi-shelf", "Lo-shelf"])
 })
 
 test("readBands returns the bands of the first equalizer", () => {
@@ -73,14 +72,28 @@ test("responseAt peaks at band frequency", () => {
   assert.ok(M.responseAt(bands, 100) < 1)
 })
 
-test("applyShape keeps frequency and q; flat zeroes gains", () => {
-  const bands = M.defaultBands()
-  const flat = M.applyShape(bands.map(b => ({ ...b, gain: 5 })), "flat")
-  assert.ok(flat.every(b => b.gain === 0))
-  const bass = M.applyShape(bands, "bass")
-  assert.ok(bass[0].gain > 0 && bass[9].gain === 0)
-  assert.deepEqual(bass.map(b => b.frequency), bands.map(b => b.frequency))
-  for (const s of M.SHAPES) assert.ok(M.applyShape(bands, s).every(b => Math.abs(b.gain) <= 12))
+test("bell response is exact: full gain at its frequency, flat far away", () => {
+  const bell = [{ type: "Bell", frequency: 1000, gain: -4, q: 1.4 }]
+  assert.ok(Math.abs(M.responseAt(bell, 1000) + 4) < 1e-6)
+  assert.ok(Math.abs(M.responseAt(bell, 20)) < 0.05)
+  assert.ok(Math.abs(M.responseAt(bell, 20000)) < 0.1)
+})
+
+test("shelves reach their gain past the corner and half of it at the corner", () => {
+  const low = [{ type: "Lo-shelf", frequency: 105, gain: 6.5, q: 0.7 }]
+  assert.ok(M.responseAt(low, 20) > 6)
+  assert.ok(Math.abs(M.responseAt(low, 105) - 3.25) < 0.05)
+  assert.ok(Math.abs(M.responseAt(low, 10000)) < 0.05)
+  const high = [{ type: "Hi-shelf", frequency: 10000, gain: -3, q: 0.7 }]
+  assert.ok(Math.abs(M.responseAt(high, 10000) + 1.5) < 0.05)
+  assert.ok(Math.abs(M.responseAt(high, 100)) < 0.05)
+})
+
+test("overlapping filters sum: the curve, not the band gain, is what you hear", () => {
+  const shp = [{ type: "Lo-shelf", frequency: 105, gain: 6.5, q: 0.7 }, { type: "Bell", frequency: 110, gain: -3, q: 0.81 }]
+  const at105 = M.responseAt(shp, 105)
+  assert.ok(at105 > 0 && at105 < 6.5 - 3 + 1, "got " + at105)
+  assert.equal(M.responseAt([{ type: "Lo-pass", frequency: 1000, gain: 0, q: 1 }], 100), 0)
 })
 
 test("formatting", () => {
@@ -101,4 +114,30 @@ test("readBands refuses equalizers with band gaps; hasEqualizer still sees them"
   assert.deepEqual(M.readBands(preset, "output"), [])
   assert.equal(M.hasEqualizer(preset, "output"), true)
   assert.equal(M.hasEqualizer({ output: { plugins_order: [] } }, "output"), false)
+})
+
+test("formatFrequencyUnit picks Hz or kHz", () => {
+  assert.equal(M.formatFrequencyUnit(125), "125 Hz")
+  assert.equal(M.formatFrequencyUnit(1000), "1 kHz")
+  assert.equal(M.formatFrequencyUnit(12500), "12.5 kHz")
+})
+
+test("parseAutoeq keeps at most 8 well-formed entries", () => {
+  const many = Array.from({ length: 20 }, (_, i) => ({ name: "P" + i, source: "s", rig: "", path: "s/p" + i }))
+  assert.equal(M.parseAutoeq(JSON.stringify(many)).length, 8)
+  assert.deepEqual(M.parseAutoeq('[{"name":1,"path":"x"},{"name":"<b>","source":"s","preset":"<b> (AutoEQ s)","path":"a/b"}]'),
+    [{ name: "<b>", source: "s", rig: "", preset: "<b> (AutoEQ s)", path: "a/b" }])
+  assert.deepEqual(M.parseAutoeq("nope"), [])
+})
+
+test("every literal strings.t/tn key used in QML exists in en.json", () => {
+  const en = JSON.parse(fs.readFileSync(path.join(__dirname, "../i18n/en.json"), "utf8"))
+  const qmlDir = path.join(__dirname, "../qml")
+  const missing = []
+  for (const f of fs.readdirSync(qmlDir).filter(f => f.endsWith(".qml"))) {
+    const src = fs.readFileSync(path.join(qmlDir, f), "utf8")
+    // Only whole literal keys: "effect." + base is a prefix with its own fallback.
+    for (const m of src.matchAll(/strings\.tn?\("([^"]+)"\s*[,)]/g)) if (!(m[1] in en)) missing.push(f + ": " + m[1])
+  }
+  assert.deepEqual(missing, [])
 })

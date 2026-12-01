@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -32,7 +33,18 @@ Panel {
   property var presets: ({ output: [], input: [] })
   property bool busy: false
   property string error: ""
-  property string notice: ""   // result of the last import
+  // Result of the last import or AutoEQ correction, kept as data and turned
+  // into text in a binding so a language switch re-renders it.
+  property var noticeData: null
+  readonly property string notice: {
+    var n = noticeData
+    if (!n) return ""
+    if (n.kind === "imported")
+      return strings.tn("imported", n.count).arg(Commons.I18n.formatNumber(n.count))
+        + (n.missing.length > 0 ? " " + strings.t("missingImpulses").arg(n.missing.join(", ")) : "")
+    if (n.kind === "autoeqApplied") return strings.t("autoeqApplied").arg(n.preset).arg(n.source)
+    return ""
+  }
 
   // ---------- Panel state ----------
   property string tab: "output"
@@ -47,20 +59,29 @@ Panel {
   property var presetData: null
   readonly property var bands: Model.readBands(presetData, tab)
   readonly property var effects: Model.readEffects(presetData, tab)
-  property var device: ({ name: "", description: "", route: "" })
+  property var device: ({ name: "", description: "", route: "", systemDefault: "" })
+  // The system default points at EasyEffects' own virtual device while a
+  // real one is in use: harmless, but confusing, and it hides the hardware.
+  readonly property bool virtualDefault: running && device.name !== "" && device.systemDefault.indexOf("easyeffects_") === 0
   property var autoloadRules: []
-  readonly property bool autoloadActive: {
+  // The preset the current device auto-loads, if any.
+  readonly property string autoloadPreset: {
     for (var i = 0; i < autoloadRules.length; i++) {
       var r = autoloadRules[i]
-      if (r.device === device.name && r.route === device.route && r.preset === tabLoaded) return true
+      if (r.device === device.name && r.route === device.route) return String(r.preset || "")
     }
-    return false
+    return ""
   }
-  property int cursor: -1
+  readonly property bool autoloadActive: tabLoaded !== "" && autoloadPreset === tabLoaded
+  readonly property bool noMic: tab === "input" && device.name === ""
+
   property string namingMode: ""   // "" | "create" | "saveAs"
   property string deleteTarget: "" // preset awaiting delete confirmation
-  // No name prompt or delete confirmation is open.
-  readonly property bool idle: namingMode === "" && deleteTarget === ""
+  property string renameTarget: "" // preset being renamed in its row
+  property string renameText: ""   // what the rename field holds now
+  property Item renameField: null  // the field itself, to tell clicks on it from clicks elsewhere
+  // No name prompt, rename or delete confirmation is open.
+  readonly property bool idle: namingMode === "" && deleteTarget === "" && renameTarget === ""
   // An EQ edit waiting to be written, bound to the preset it was made on so
   // a tab or preset switch inside the debounce window cannot redirect it.
   property var pendingEdit: null
@@ -69,6 +90,43 @@ Panel {
   readonly property bool hasEqualizer: Model.hasEqualizer(presetData, tab)
   property bool cycling: false
   property string cycleCurrent: ""
+
+  // The preset's (first) equalizer; it has its own switch in the EQ header,
+  // so the effects list leaves it out.
+  readonly property var eqEffect: {
+    for (var i = 0; i < effects.length; i++) if (effects[i].base === "equalizer") return effects[i]
+    return null
+  }
+  readonly property var otherEffects: effects.filter(function(e) { return eqEffect === null || e.id !== eqEffect.id })
+  // Whether equalizer edits are heard right now.
+  readonly property bool eqAudible: running && !bypass && eqEffect !== null && eqEffect.enabled
+  readonly property bool showEq: running && tabLoaded !== "" && !noMic
+
+  // ---------- AutoEQ ----------
+  property string autoeqQuery: ""
+  property var autoeqResults: []
+  property string autoeqState: ""   // "" | "loading" | "none" | "offline"
+  property int autoeqSeq: 0
+  readonly property bool showAutoeq: running && tab === "output"
+
+  // ---------- Keyboard cursor ----------
+  // One highlight at a time across sections; the mouse moves it too.
+  property bool cursorActive: false
+  property string section: "presets"  // presets | search | results | eq | effects | autoload
+  property int index: 0
+  property int eqBand: -1             // band picked in the EQ section, or -1
+  readonly property var sections: {
+    // Same order as on screen.
+    var list = ["presets"]
+    if (showEq && shownBands.length > 0) list.push("eq")
+    if (showAutoeq) list.push("search")
+    if (showAutoeq && autoeqResults.length > 0) list.push("results")
+    if (showEq && otherEffects.length > 0) list.push("effects")
+    if (showEq && device.name !== "") list.push("autoload")
+    return list
+  }
+
+  readonly property color dim: root.bar ? Qt.darker(root.bar.foreground, 1.4) : Qt.darker(Commons.Color.foreground, 1.4)
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("../i18n") }
 
@@ -103,8 +161,10 @@ Panel {
   }
 
   // Runs a state-changing command, then refreshes everything it may touch.
+  // A new action clears the previous notice.
   function act(args, after) {
     root.busy = true
+    root.noticeData = null
     run(args, function(code, out, err) {
       root.busy = false
       root.error = code === 0 ? "" : (Model.parseError(err) || err.trim().slice(0, 200))
@@ -128,7 +188,8 @@ Panel {
     run(["list"], function(code, out) { root.presets = Model.parseList(out) })
     run(["device", root.tab], function(code, out) {
       var d = Model.parseJson(out, {})
-      root.device = { name: String(d.name || ""), description: String(d.description || ""), route: String(d.route || "") }
+      root.device = { name: String(d.name || ""), description: String(d.description || ""),
+                      route: String(d.route || ""), systemDefault: String(d.systemDefault || "") }
     })
     run(["autoload", "list", root.tab], function(code, out) {
       var list = Model.parseJson(out, [])
@@ -150,12 +211,10 @@ Panel {
   }
 
   // ---------- Actions ----------
-  function loadPreset(name, announce) {
+  function loadPreset(name) {
     root.deleteTarget = ""
-    if (!name || name === root.tabLoaded && !announce) return
-    act(["load", root.tab, name], function(code) {
-      if (code === 0 && announce) notify(strings.t("presetChanged").arg(name))
-    })
+    if (!name || name === root.tabLoaded) return
+    act(["load", root.tab, name])
   }
 
   function loadOutput(name) {
@@ -191,6 +250,7 @@ Panel {
   function openApp() { Quickshell.execDetached(["easyeffects"]) }
 
   function toggleFavorite(name) {
+    if (!name) return
     var favs = root.favorites.slice()
     var idx = favs.indexOf(name)
     if (idx >= 0) favs.splice(idx, 1); else favs.push(name)
@@ -199,6 +259,7 @@ Panel {
   }
 
   function toggleEffect(effect) {
+    if (!effect || !root.tabLoaded) return
     act(["set-effect", root.tab, root.tabLoaded, effect.id, effect.enabled ? "off" : "on"],
         function(code, out) { if (code === 0) root.presetData = Model.parseJson(out, root.presetData) })
   }
@@ -222,9 +283,34 @@ Panel {
     })
   }
 
-  function applyShape(shape) {
-    var base = root.shownBands.length > 0 ? root.shownBands : Model.defaultBands()
-    setBands(Model.applyShape(base, shape))
+  function copyBands() {
+    return root.shownBands.map(function(b) { return { type: b.type, frequency: b.frequency, gain: b.gain, q: b.q } })
+  }
+
+  function resetEq() {
+    var next = copyBands()
+    for (var i = 0; i < next.length; i++) next[i].gain = 0
+    if (next.length > 0) setBands(next)
+  }
+
+  function addEqualizer() { setBands(Model.defaultBands()) }
+
+  function nudgeBand(i, delta) {
+    var next = copyBands()
+    if (i < 0 || i >= next.length) return
+    next[i].gain = Math.max(-36, Math.min(36, Model.roundGain(next[i].gain + delta)))
+    setBands(next)
+  }
+
+  function resetBand(i) {
+    var next = copyBands()
+    if (i < 0 || i >= next.length || next[i].gain === 0) return
+    next[i].gain = 0
+    setBands(next)
+  }
+
+  function useRealDevice() {
+    act(["device", "use", root.tab])
   }
 
   function toggleAutoload() {
@@ -233,19 +319,95 @@ Panel {
     else act(["autoload", "set", root.tab, root.tabLoaded])
   }
 
+  function nameTaken(name) {
+    return root.tabPresets.indexOf(String(name || "").trim()) >= 0
+  }
+
+  function startNaming(mode) {
+    root.deleteTarget = ""
+    root.namingMode = mode
+    var f = field("nameField")
+    if (!f) return
+    f.text = mode === "saveAs" ? root.tabLoaded + " 2" : ""
+    f.forceActiveFocus()
+    if (mode === "saveAs") f.selectAll()
+  }
+
   function submitName(name) {
     name = String(name || "").trim()
-    if (!name) { root.namingMode = ""; return }
+    if (!name) { root.namingMode = ""; focusPanel(); return }
+    if (nameTaken(name)) return
     var mode = root.namingMode
     root.namingMode = ""
+    focusPanel()
     var args = mode === "saveAs" ? ["save-as", root.tab, root.tabLoaded, name] : ["create", root.tab, name]
     act(args, function(code) { if (code === 0) root.act(["load", root.tab, name]) })
+  }
+
+  function cancelNaming() {
+    root.namingMode = ""
+    focusPanel()
   }
 
   function askDelete(name) {
     if (!name) return
     root.namingMode = ""
+    root.renameTarget = ""
     root.deleteTarget = name
+  }
+
+  function startRename(name) {
+    if (!name) return
+    root.namingMode = ""
+    root.deleteTarget = ""
+    root.renameTarget = name
+  }
+
+  function cancelRename() {
+    root.renameTarget = ""
+    focusPanel()
+  }
+
+  // Any press inside the panel that is not on the field being edited ends a
+  // rename (saving it) and takes focus out of the search field, so a click
+  // on empty space never leaves the panel stuck in a text field.
+  function panelPressed(scenePos) {
+    if (root.renameTarget !== "" && !inside(root.renameField, scenePos)) finishRename(root.renameText)
+    var search = field("searchField")
+    if (search && search.activeFocus && !inside(search, scenePos)) focusPanel()
+  }
+
+  function inside(item, scenePos) {
+    if (!item || !item.visible) return false
+    var p = item.mapFromItem(null, scenePos.x, scenePos.y)
+    return p.x >= 0 && p.y >= 0 && p.x <= item.width && p.y <= item.height
+  }
+
+  function finishRename(text) {
+    var name = String(text || "").trim()
+    if (!name || name === root.renameTarget || nameTaken(name)) cancelRename()
+    else submitRename(name)
+  }
+
+  function submitRename(text) {
+    var old = root.renameTarget
+    var name = String(text || "").trim()
+    if (!old) return
+    if (!name || name === old) { cancelRename(); return }
+    if (nameTaken(name)) return
+    var tab = root.tab
+    root.renameTarget = ""
+    focusPanel()
+    act(["rename", tab, old, name], function(code) {
+      if (code !== 0 || tab !== "output") return
+      // The favorite follows the preset to its new name.
+      var favs = root.favorites.slice()
+      var i = favs.indexOf(old)
+      if (i < 0) return
+      favs[i] = name
+      root.settings = Object.assign({}, root.settings, { favorites: favs })
+      if (root.bar && root.bar.shell) root.bar.shell.updateEntryInline(root.moduleName, root.settings)
+    })
   }
 
   function confirmDelete() {
@@ -258,7 +420,7 @@ Panel {
       if (tab === "output" && root.favorites.indexOf(name) >= 0) root.toggleFavorite(name)
       // Rows shift after a delete; park the cursor rather than land on a
       // different preset.
-      root.cursor = -1
+      root.cursorActive = false
       if (tab === root.tab && name === root.tabLoaded) root.presetData = null
     })
   }
@@ -266,7 +428,7 @@ Panel {
   // Opens the desktop file chooser, then copies the picked presets in. Each
   // file says whether it is an output or an input preset.
   function importPresets() {
-    root.notice = ""
+    root.noticeData = null
     root.resetModes()
     runCommand(["omarchy-file-select", "--title", strings.t("importTitle"), "--multiple", "--extensions", "json"],
                function(code, out) {
@@ -285,10 +447,44 @@ Panel {
         }
         var type = imported[0].type === "input" ? "input" : "output"
         if (type !== root.tab) root.switchTab(type)
-        root.notice = strings.tn("imported", imported.length).arg(Commons.I18n.formatNumber(imported.length))
-          + (missing.length > 0 ? " " + strings.t("missingImpulses").arg(missing.join(", ")) : "")
+        root.noticeData = { kind: "imported", count: imported.length, missing: missing }
       })
     })
+  }
+
+  // ---------- AutoEQ ----------
+  function searchAutoeq() {
+    var q = root.autoeqQuery.trim()
+    var seq = ++root.autoeqSeq
+    if (q.length < 2) { root.autoeqResults = []; root.autoeqState = ""; return }
+    root.autoeqState = "loading"
+    run(["autoeq", "search", q], function(code, out) {
+      if (seq !== root.autoeqSeq) return  // a newer search is under way
+      if (code !== 0) { root.autoeqResults = []; root.autoeqState = "offline"; return }
+      root.autoeqResults = Model.parseAutoeq(out)
+      root.autoeqState = root.autoeqResults.length === 0 ? "none" : ""
+    })
+  }
+
+  // The backend creates the correction's preset, or loads it when this
+  // measurement was applied before.
+  function applyAutoeq(entry) {
+    if (!entry) return
+    act(["autoeq", "apply", entry.path], function(code, out) {
+      if (code !== 0) return
+      clearSearch()
+      focusPanel()
+      var r = Model.parseJson(out, {})
+      if (r.existed !== true)
+        root.noticeData = { kind: "autoeqApplied", preset: Model.cleanName(r.preset), source: Model.cleanName(r.source) }
+    })
+  }
+
+  function clearSearch() {
+    var f = field("searchField")
+    if (f) f.text = ""
+    root.autoeqResults = []
+    root.autoeqState = ""
   }
 
   function notify(message) {
@@ -302,24 +498,124 @@ Panel {
     if (eqDebounce.running) flushBands()
     root.tab = next
     root.presetData = null
-    root.cursor = -1
+    // The other tab's device and rules are wrong here until refresh answers.
+    root.device = { name: "", description: "", route: "", systemDefault: "" }
+    root.autoloadRules = []
+    root.cursorActive = false
+    root.section = "presets"
+    root.index = 0
+    root.eqBand = -1
     resetModes()
+    focusPanel()  // a hidden search or name field must not keep the keys
     refresh()
   }
 
   function resetModes() {
     root.namingMode = ""
     root.deleteTarget = ""
+    root.renameTarget = ""
+  }
+
+  function focusPanel() {
+    if (panel.loadedContent) panel.loadedContent.forceActiveFocus()
+  }
+
+  function field(name) {
+    return panel.loadedContent ? panel.loadedContent[name] : null
+  }
+
+  // ---------- Keyboard navigation ----------
+  function sectionLength(name) {
+    switch (name) {
+      case "presets": return root.tabPresets.length
+      case "results": return root.autoeqResults.length
+      case "effects": return root.otherEffects.length
+      case "search": case "eq": case "autoload": return 1
+    }
+    return 0
+  }
+
+  function enterSection(name, fromBelow) {
+    root.section = name
+    root.index = fromBelow ? Math.max(0, sectionLength(name) - 1) : 0
+    root.eqBand = -1
+    var f = field("searchField")
+    if (name === "search" && f) f.forceActiveFocus()
+    else focusPanel()
+  }
+
+  function step(dy) {
+    var len = sectionLength(root.section)
+    var next = root.index + dy
+    if (next >= 0 && next < len) { root.index = next; return }
+    var at = root.sections.indexOf(root.section)
+    var target = root.sections[at + (dy > 0 ? 1 : -1)]
+    if (target !== undefined) enterSection(target, dy < 0)
   }
 
   function moveCursor(dx, dy) {
     // Moving away from the preset being confirmed cancels the confirmation,
     // so Enter never deletes something other than what the cursor shows.
     root.deleteTarget = ""
+    if (!root.cursorActive || root.sections.indexOf(root.section) < 0) {
+      root.cursorActive = true
+      root.section = "presets"
+      root.index = Math.max(0, root.tabPresets.indexOf(root.tabLoaded))
+      root.eqBand = -1
+      return
+    }
+    if (root.section === "eq") {
+      var n = root.shownBands.length
+      if (dx !== 0 && n > 0) { root.eqBand = root.eqBand < 0 ? (dx > 0 ? 0 : n - 1) : Math.max(0, Math.min(n - 1, root.eqBand + dx)); return }
+      if (dy !== 0 && root.eqBand >= 0) { nudgeBand(root.eqBand, dy > 0 ? -0.5 : 0.5); return }
+    }
     if (dx !== 0) { switchTab(dx > 0 ? "input" : "output"); return }
-    var n = root.tabPresets.length
-    if (n === 0) return
-    root.cursor = root.cursor < 0 ? Math.max(0, root.tabPresets.indexOf(root.tabLoaded)) : (root.cursor + dy + n) % n
+    if (dy !== 0) step(dy)
+  }
+
+  function activate() {
+    if (!root.cursorActive) return
+    switch (root.section) {
+      case "presets":
+        if (root.deleteTarget !== "") confirmDelete()
+        else loadPreset(root.tabPresets[root.index])
+        break
+      case "results": applyAutoeq(root.autoeqResults[root.index]); break
+      case "eq": root.eqBand = root.eqBand < 0 ? 0 : -1; break
+      case "effects": toggleEffect(root.otherEffects[root.index]); break
+      case "autoload": toggleAutoload(); break
+    }
+  }
+
+  function handleEscape() {
+    if (root.deleteTarget !== "") { root.deleteTarget = ""; return }
+    if (root.section === "eq" && root.eqBand >= 0) { root.eqBand = -1; return }
+    root.close()
+  }
+
+  function hoverRow(name, i) {
+    // Pointing at another row cancels a pending delete, as moving the
+    // keyboard cursor does.
+    if (root.deleteTarget !== "" && (name !== "presets" || root.tabPresets[i] !== root.deleteTarget))
+      root.deleteTarget = ""
+    root.cursorActive = true
+    root.section = name
+    root.index = i
+    if (name !== "eq") root.eqBand = -1
+  }
+
+  function hasCursor(name, i) {
+    return root.cursorActive && root.section === name && root.index === i
+  }
+
+  // Keeps the cursor row inside the scrolled panel.
+  function reveal(item) {
+    if (!item || !panel.loadedContent) return
+    var flick = panel.loadedContent.scrollFlick
+    if (!flick) return
+    var p = item.mapToItem(flick.contentItem, 0, 0)
+    if (p.y < flick.contentY) flick.contentY = p.y
+    else if (p.y + item.height > flick.contentY + flick.height) flick.contentY = p.y + item.height - flick.height
   }
 
   // ---------- IPC: omarchy-shell ryanbromati.omafx <method> ----------
@@ -338,36 +634,35 @@ Panel {
   }
 
   Timer { id: eqDebounce; interval: 250; onTriggered: root.flushBands() }
+  Timer { id: searchDebounce; interval: 300; onTriggered: root.searchAutoeq() }
   // Cheap status poll so the icon follows changes made elsewhere; faster
   // while the panel is open.
   Timer { interval: root.opened ? 3000 : 10000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.refresh() }
 
+  // Every opening starts clean: no stale notice, search or text focus, so
+  // the first keys move the cursor.
   onOpenedChanged: {
+    // Closing the panel (a click outside) ends a rename like any other blur.
+    if (!opened && root.renameTarget !== "") finishRename(root.renameText)
     if (opened) {
       root.tab = "output"
-      root.cursor = -1
+      root.cursorActive = false
+      root.section = "presets"
+      root.eqBand = -1
+      root.noticeData = null
+      root.error = ""
       resetModes()
+      clearSearch()
+      focusPanel()
       refresh()
     }
   }
   onTabLoadedChanged: {
     if (eqDebounce.running) flushBands()
+    root.eqBand = -1
     if (opened) refreshPreset()
   }
-
-  // The preset's (first) equalizer in the chain, if it has one.
-  readonly property var eqEffect: {
-    for (var i = 0; i < effects.length; i++) if (effects[i].base === "equalizer") return effects[i]
-    return null
-  }
-  // Whether equalizer edits are heard right now.
-  readonly property bool eqAudible: running && !bypass && eqEffect !== null && eqEffect.enabled
-  readonly property string eqHint: {
-    if (shownBands.length === 0) return ""
-    if (bypass) return strings.t("bypassedHint")
-    if (eqEffect !== null && !eqEffect.enabled) return strings.t("eqOffHint")
-    return ""
-  }
+  onSectionsChanged: if (root.cursorActive && root.sections.indexOf(root.section) < 0) root.cursorActive = false
 
   // ---------- Bar icon ----------
   readonly property string iconGlyph: !root.running ? "\u{F066A}" : (root.bypass ? "\u{F0EA3}" : "\u{F0EA2}")
@@ -378,6 +673,9 @@ Panel {
                  strings.t("tooltip").arg(strings.t("input")).arg(root.loadedInput || strings.t("none"))]
     return root.bypass ? strings.t("tooltipBypass").arg(lines.join("\n")) : lines.join("\n")
   }
+  readonly property string stateWord: !root.installed ? strings.t("stateMissing")
+    : !root.running ? strings.t("stateStopped")
+    : root.bypass ? strings.t("stateBypassed") : strings.t("stateOn")
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
@@ -410,106 +708,120 @@ Panel {
     open: root.opened
     focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(400))
-    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(640))
 
     content: PanelKeyCatcher {
+      id: keys
+      property alias scrollFlick: scrollArea.contentItem
+      // Reached from the root's functions, which cannot see ids in here.
+      property alias nameField: nameField
+      property alias searchField: searchField
       anchors.fill: parent
       implicitHeight: column.implicitHeight
-      blocked: root.namingMode !== ""
+      blocked: nameField.activeFocus || searchField.activeFocus || root.renameTarget !== ""
       onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
-      onActivateRequested: {
-        if (root.deleteTarget !== "") root.confirmDelete()
-        else if (root.cursor >= 0) root.loadPreset(root.tabPresets[root.cursor])
-      }
-      onCloseRequested: {
-        if (root.deleteTarget !== "") root.deleteTarget = ""
-        else root.close()
-      }
-      onDeleteRequested: if (root.cursor >= 0) root.askDelete(root.tabPresets[root.cursor])
+      onActivateRequested: root.activate()
+      onCloseRequested: root.handleEscape()
       onTabRequested: function(direction) { root.switchPanel(direction) }
+      onDeleteRequested: if (root.cursorActive && root.section === "presets") root.askDelete(root.tabPresets[root.index])
       onTextKey: function(t) {
         if (t === "b") root.toggleBypass()
-        else if (t === "f" && root.tab === "output" && root.cursor >= 0) root.toggleFavorite(root.tabPresets[root.cursor])
+        else if (t === "f" && root.tab === "output" && root.cursorActive && root.section === "presets") root.toggleFavorite(root.tabPresets[root.index])
+        else if (t === "/" && root.showAutoeq) { root.cursorActive = true; root.enterSection("search", false) }
+        else if (t === "r" && root.cursorActive && root.section === "presets") root.startRename(root.tabPresets[root.index])
+        else if (t === "0" && root.section === "eq" && root.eqBand >= 0) root.resetBand(root.eqBand)
       }
 
-      Column {
-        id: column
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        spacing: Style.space(12)
-
-        // ---------- Hero: icon · title/status · bypass switch ----------
-        Item {
-          width: parent.width
-          implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight, bypassSwitch.implicitHeight)
-
-          PlainText {
-            id: heroIcon
-            text: root.iconGlyph
-            font.pixelSize: Style.font.display
-            opacity: root.running && !root.bypass ? 1 : 0.5
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-          }
-
-          Column {
-            id: heroLabels
-            anchors.left: heroIcon.right
-            anchors.leftMargin: Style.space(14)
-            anchors.right: bypassSwitch.left
-            anchors.rightMargin: Style.space(10)
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(2)
-
-            PlainText {
-              text: strings.t("title")
-              font.pixelSize: Style.font.title
-              font.bold: true
-              elide: Text.ElideRight
-              width: parent.width
-            }
-            PlainText {
-              text: (!root.installed ? strings.t("notInstalled")
-                    : !root.running ? strings.t("notRunning")
-                    : root.bypass ? strings.t("effectsOff") : strings.t("effectsOn")).toUpperCase()
-              opacity: 0.6
-              font.pixelSize: Style.font.caption
-              font.bold: true
-              font.letterSpacing: 1.2
-              elide: Text.ElideRight
-              width: parent.width
-            }
-          }
-
-          ToggleSwitch {
-            id: bypassSwitch
-            visible: root.running
-            checked: !root.bypass
-            busy: root.busy
-            foreground: root.bar.foreground
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            onToggled: root.toggleBypass()
-          }
+      ScrollView {
+        id: scrollArea
+        anchors.fill: parent
+        clip: true
+        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+        ScrollBar.vertical.policy: column.implicitHeight > height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+        Binding {
+          target: scrollArea.contentItem
+          property: "interactive"
+          value: column.implicitHeight > scrollArea.height
         }
 
-        // ---------- Not installed / not running ----------
         Column {
-          visible: !root.running
-          width: parent.width
-          spacing: Style.space(8)
+          id: column
+          width: scrollArea.availableWidth
+          spacing: Style.space(12)
 
+          // Watches presses without taking them: buttons and rows still work.
+          PointHandler {
+            id: pressWatch
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onActiveChanged: if (active) root.panelPressed(pressWatch.point.scenePosition)
+          }
+
+          // ---------- Hero: loaded preset · state · bypass ----------
+          PanelHero {
+            width: parent.width
+            title: root.running ? (root.tabLoaded || strings.t("noPreset")) : strings.t("title")
+            meta: strings.t("heroMeta").arg(root.stateWord).toUpperCase()
+            foreground: root.bar.foreground
+            fontFamily: root.bar.fontFamily
+            iconOpacity: root.running && !root.bypass ? 1 : 0.5
+            iconComponent: Text {
+              textFormat: Text.PlainText
+              text: root.iconGlyph
+              color: root.bar.foreground
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.display
+            }
+            trailingControl: Item {
+              visible: root.running
+              implicitWidth: bypassSwitch.implicitWidth
+              implicitHeight: bypassSwitch.implicitHeight
+              property bool hovered: false
+              ToggleSwitch {
+                id: bypassSwitch
+                anchors.centerIn: parent
+                checked: !root.bypass
+                busy: root.busy
+                foreground: root.bar.foreground
+                onToggled: root.toggleBypass()
+                onHovered: function(h) { parent.hovered = h }
+              }
+              PanelToolTip {
+                visible: parent.hovered
+                text: strings.t("bypassTip")
+                fontFamily: root.bar.fontFamily
+              }
+            }
+          }
+
+          PlainText {
+            visible: root.error !== ""
+            text: strings.t("error").arg(root.error)
+            color: root.bar.urgent
+            font.pixelSize: Style.font.caption
+            width: parent.width
+            wrapMode: Text.Wrap
+          }
+
+          PlainText {
+            visible: root.notice !== ""
+            text: root.notice
+            color: root.dim
+            font.pixelSize: Style.font.caption
+            width: parent.width
+            wrapMode: Text.Wrap
+          }
+
+          // ---------- Not installed / not running ----------
           PlainText {
             visible: !root.installed
             text: strings.t("installHint")
-            opacity: 0.7
+            color: root.dim
             font.pixelSize: Style.font.bodySmall
             width: parent.width
             wrapMode: Text.Wrap
           }
           Row {
-            visible: root.installed
+            visible: root.installed && !root.running
             spacing: Style.space(6)
             Button {
               text: strings.t("start")
@@ -527,325 +839,298 @@ Panel {
               onClicked: root.openApp()
             }
           }
-        }
 
-        // ---------- Running: tabs, presets, autoload, EQ, effects ----------
-        Column {
-          visible: root.running
-          width: parent.width
-          spacing: Style.space(12)
-
-          ButtonGroup {
+          // ---------- Running ----------
+          Column {
+            visible: root.running
             width: parent.width
-            options: [{ value: "output", label: strings.t("output") }, { value: "input", label: strings.t("input") }]
-            value: root.tab
-            focusable: false
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
-            fontSize: Style.font.bodySmall
-            onChanged: function(v) { root.switchTab(v) }
-          }
+            spacing: Style.space(12)
 
-          PanelSectionHeader {
-            text: strings.t("presets")
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
-          }
-
-          PlainText {
-            visible: root.tabPresets.length === 0
-            text: strings.t("noPresets")
-            opacity: 0.6
-            font.pixelSize: Style.font.bodySmall
-          }
-
-          Flickable {
-            id: presetScroll
-            visible: root.tabPresets.length > 0
-            width: parent.width
-            height: Math.min(presetColumn.implicitHeight, Style.space(240))
-            contentHeight: presetColumn.implicitHeight
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-
-            Column {
-              id: presetColumn
+            ButtonGroup {
               width: parent.width
-              spacing: Style.space(2)
+              options: [{ value: "output", label: strings.t("output") }, { value: "input", label: strings.t("input") }]
+              value: root.tab
+              focusable: false
+              foreground: root.bar.foreground
+              fontFamily: root.bar.fontFamily
+              fontSize: Style.font.bodySmall
+              onChanged: function(v) { root.switchTab(v) }
+            }
 
-              Repeater {
-                model: root.tabPresets
+            // Where the processed sound goes (or comes from), and a nudge
+            // when the system default is EasyEffects' own virtual device.
+            PlainText {
+              visible: root.device.name !== ""
+              text: strings.t(root.tab === "output" ? "playingThrough" : "recordingFrom").arg(root.device.description)
+              color: root.dim
+              font.pixelSize: Style.font.caption
+              width: parent.width
+              elide: Text.ElideRight
+            }
+            Column {
+              visible: root.virtualDefault
+              width: parent.width
+              spacing: Style.space(4)
+              PlainText {
+                text: strings.t(root.tab === "output" ? "virtualDefaultOutput" : "virtualDefaultInput")
+                color: root.dim
+                font.pixelSize: Style.font.caption
+                width: parent.width
+                wrapMode: Text.Wrap
+              }
+              Button {
+                text: strings.t("useDevice").arg(root.device.description)
+                bordered: true
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                fontSize: Style.font.caption
+                onClicked: root.useRealDevice()
+              }
+            }
 
-                Item {
-                  id: row
-                  required property var modelData
-                  required property int index
-                  readonly property bool loaded: modelData === root.tabLoaded
-                  readonly property bool favorite: root.favorites.indexOf(modelData) >= 0
-                  width: presetColumn.width
-                  height: presetButton.implicitHeight
+            // ---------- Presets ----------
+            Column {
+              width: parent.width
+              spacing: Style.space(4)
 
-                  Button {
-                    id: presetButton
-                    anchors.left: parent.left
-                    anchors.right: star.left
-                    anchors.rightMargin: Style.space(4)
-                    leftAlign: true
-                    text: row.modelData
-                    iconText: row.loaded ? "\u{F0EA2}" : ""
-                    active: row.loaded
-                    hasCursor: root.cursor === row.index
-                    foreground: root.bar.foreground
-                    fontFamily: root.bar.fontFamily
-                    fontSize: Style.font.bodySmall
-                    onClicked: root.loadPreset(row.modelData)
-                    onHovered: function(h) { if (h) root.cursor = row.index }
-                  }
+              PanelSectionHeader {
+                text: strings.t("presets")
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+              }
 
-                  Button {
-                    id: star
-                    visible: root.tab === "output"
-                    width: visible ? implicitWidth : 0
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    iconText: row.favorite ? "\u{F04CE}" : "\u{F04D2}"
-                    tooltipText: strings.t("favorite")
-                    foreground: root.bar.foreground
-                    fontFamily: root.bar.fontFamily
-                    opacity: row.favorite ? 1 : 0.45
-                    onClicked: root.toggleFavorite(row.modelData)
+              PlainText {
+                visible: root.noMic
+                text: strings.t("noMic")
+                color: root.dim
+                font.pixelSize: Style.font.bodySmall
+              }
+              PlainText {
+                visible: root.tabPresets.length === 0
+                text: strings.t(root.tab === "output" ? "noOutputPresets" : "noInputPresets")
+                color: root.dim
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              Flickable {
+                id: presetFlick
+                visible: root.tabPresets.length > 0
+                width: parent.width
+                readonly property real rowHeight: Style.spacing.controlHeight
+                height: Math.min(presetColumn.implicitHeight, rowHeight * 5 + presetColumn.spacing * 4)
+                contentHeight: presetColumn.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                interactive: contentHeight > height
+
+                Column {
+                  id: presetColumn
+                  width: presetFlick.width
+                  spacing: Style.space(2)
+
+                  Repeater {
+                    model: root.tabPresets
+                    PresetRow { list: presetColumn; flick: presetFlick }
                   }
                 }
               }
-            }
-          }
 
-          // Create / save-as name prompt.
-          Flow {
-            width: parent.width
-            spacing: Style.space(6)
-
-            Button {
-              visible: root.idle
-              text: strings.t("createPreset")
-              iconText: "\u{F0415}"
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
-              fontSize: Style.font.bodySmall
-              onClicked: { root.namingMode = "create"; nameField.text = ""; nameField.forceActiveFocus() }
-            }
-            Button {
-              visible: root.idle && root.tabLoaded !== ""
-              text: strings.t("saveAs")
-              iconText: "\u{F0193}"
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
-              fontSize: Style.font.bodySmall
-              onClicked: { root.namingMode = "saveAs"; nameField.text = root.tabLoaded + " 2"; nameField.forceActiveFocus(); nameField.selectAll() }
-            }
-            Button {
-              visible: root.idle && root.tabLoaded !== ""
-              text: strings.t("delete")
-              iconText: "\u{F0A7A}"
-              tooltipText: strings.t("deleteHint")
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
-              fontSize: Style.font.bodySmall
-              onClicked: root.askDelete(root.tabLoaded)
-            }
-            Button {
-              visible: root.idle
-              text: strings.t("import")
-              iconText: "\u{F0552}"
-              tooltipText: strings.t("importHint")
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
-              fontSize: Style.font.bodySmall
-              onClicked: root.importPresets()
-            }
-            TextField {
-              id: nameField
-              visible: root.namingMode !== ""
-              width: parent.width - saveButton.width - cancelButton.width - parent.spacing * 2
-              placeholderText: strings.t("newPresetName")
-              foreground: root.bar.foreground
-              maximumLength: 64
-              onAccepted: root.submitName(text)
-              Keys.onEscapePressed: root.namingMode = ""
-            }
-            Button {
-              id: saveButton
-              visible: root.namingMode !== ""
-              width: visible ? implicitWidth : 0
-              text: strings.t("save")
-              bordered: true
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
-              fontSize: Style.font.bodySmall
-              onClicked: root.submitName(nameField.text)
-            }
-            Button {
-              id: cancelButton
-              visible: root.namingMode !== ""
-              width: visible ? implicitWidth : 0
-              text: strings.t("cancel")
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
-              fontSize: Style.font.bodySmall
-              onClicked: root.namingMode = ""
-            }
-          }
-
-          // Delete confirmation, inline so it reads with the list above.
-          Item {
-            visible: root.deleteTarget !== ""
-            width: parent.width
-            implicitHeight: Math.max(deleteQuestion.implicitHeight, deleteButtons.implicitHeight)
-
-            PlainText {
-              id: deleteQuestion
-              text: strings.t("deleteConfirm").arg(root.deleteTarget)
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.Wrap
-              anchors.left: parent.left
-              anchors.right: deleteButtons.left
-              anchors.rightMargin: Style.space(8)
-              anchors.verticalCenter: parent.verticalCenter
-            }
-            Row {
-              id: deleteButtons
-              spacing: Style.space(6)
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              Button {
-                text: strings.t("delete")
-                bordered: true
-                foreground: root.bar.urgent
-                fontFamily: root.bar.fontFamily
-                fontSize: Style.font.bodySmall
-                onClicked: root.confirmDelete()
-              }
-              Button {
-                text: strings.t("cancel")
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                fontSize: Style.font.bodySmall
-                onClicked: root.deleteTarget = ""
-              }
-            }
-          }
-
-          PlainText {
-            visible: root.notice !== ""
-            text: root.notice
-            opacity: 0.7
-            font.pixelSize: Style.font.caption
-            width: parent.width
-            wrapMode: Text.Wrap
-          }
-
-          // Autoload on the current device (EasyEffects' own autoload files).
-          Toggle {
-            visible: root.tabLoaded !== ""
-            width: parent.width
-            label: strings.t("autoload")
-            description: !root.device.name ? strings.t("noDevice")
-              : (root.autoloadActive ? strings.t("autoloadOn") : strings.t("autoloadOff"))
-                  .arg(root.device.description + " · " + root.device.route)
-            checked: root.autoloadActive
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
-            titleSize: Style.font.bodySmall
-            onClicked: root.toggleAutoload()
-          }
-
-          // ---------- Equalizer ----------
-          PanelSeparator { visible: root.tabLoaded !== ""; foreground: root.bar.foreground }
-
-          Column {
-            visible: root.tabLoaded !== ""
-            width: parent.width
-            spacing: Style.space(8)
-
-            // The equalizer's own on/off sits beside its title, so the curve
-            // never looks live while it is switched off.
-            Item {
-              width: parent.width
-              implicitHeight: Math.max(eqHeader.implicitHeight, eqSwitch.implicitHeight)
-              PanelSectionHeader {
-                id: eqHeader
-                text: strings.t("equalizer")
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-              }
-              ToggleSwitch {
-                id: eqSwitch
-                visible: root.eqEffect !== null
-                checked: root.eqEffect !== null && root.eqEffect.enabled
-                busy: root.busy
-                foreground: root.bar.foreground
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                onToggled: root.toggleEffect(root.eqEffect)
-              }
-            }
-
-            PlainText {
-              visible: root.eqHint !== ""
-              text: root.eqHint
-              opacity: 0.7
-              font.pixelSize: Style.font.caption
-              width: parent.width
-              wrapMode: Text.Wrap
-            }
-
-            EqCurve {
-              visible: root.shownBands.length > 0
-              opacity: root.eqAudible ? 1 : 0.45
-              width: parent.width
-              height: Style.space(150)
-              bands: root.shownBands
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
-              onEdited: function(next) { root.setBands(next) }
-            }
-
-            PlainText {
-              visible: root.hasEqualizer && root.shownBands.length === 0
-              text: strings.t("eqUnsupported")
-              opacity: 0.6
-              font.pixelSize: Style.font.bodySmall
-              width: parent.width
-              wrapMode: Text.Wrap
-            }
-
-            PlainText {
-              visible: root.shownBands.length > 0
-              text: strings.t("quickShapes")
-              opacity: 0.6
-              font.pixelSize: Style.font.caption
-            }
-
-            Flow {
-              width: parent.width
-              spacing: Style.space(4)
-              opacity: root.eqAudible || root.shownBands.length === 0 ? 1 : 0.45
-
-              Repeater {
-                model: Model.SHAPES
+              // Actions, or the name prompt in their place.
+              Row {
+                visible: root.namingMode === ""
+                spacing: Style.space(6)
                 Button {
-                  required property var modelData
-                  text: strings.t("shape." + modelData)
-                  tooltipText: strings.t("shapeHint." + modelData)
-                  visible: root.shownBands.length > 0
+                  text: strings.t("createPreset")
+                  iconText: "\u{F0415}"
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  fontSize: Style.font.bodySmall
+                  onClicked: root.startNaming("create")
+                }
+                Button {
+                  visible: root.tabLoaded !== ""
+                  text: strings.t("saveAs")
+                  iconText: "\u{F0818}"
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  fontSize: Style.font.bodySmall
+                  onClicked: root.startNaming("saveAs")
+                }
+                Button {
+                  text: strings.t("import")
+                  iconText: "\u{F0552}"
+                  tooltipText: strings.t("importHint")
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  fontSize: Style.font.bodySmall
+                  onClicked: root.importPresets()
+                }
+              }
+
+              Item {
+                visible: root.namingMode !== ""
+                width: parent.width
+                implicitHeight: Math.max(nameField.implicitHeight, saveButton.implicitHeight)
+
+                TextField {
+                  id: nameField
+                  anchors.left: parent.left
+                  anchors.right: cancelButton.left
+                  anchors.rightMargin: Style.space(6)
+                  anchors.verticalCenter: parent.verticalCenter
+                  placeholderText: strings.t("newPresetName")
+                  foreground: root.bar.foreground
+                  maximumLength: 100
+                  onAccepted: root.submitName(text)
+                  Keys.onEscapePressed: root.cancelNaming()
+                }
+                Button {
+                  id: cancelButton
+                  anchors.right: saveButton.left
+                  anchors.rightMargin: Style.space(6)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: strings.t("cancel")
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  fontSize: Style.font.bodySmall
+                  onClicked: root.cancelNaming()
+                }
+                Button {
+                  id: saveButton
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: strings.t("save")
+                  bordered: true
+                  enabled: nameField.text.trim() !== "" && !root.nameTaken(nameField.text)
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  fontSize: Style.font.bodySmall
+                  onClicked: root.submitName(nameField.text)
+                }
+              }
+              PlainText {
+                visible: root.namingMode !== "" && root.nameTaken(nameField.text)
+                text: strings.t("nameTaken")
+                color: root.bar.urgent
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            // ---------- Equalizer ----------
+            PanelSeparator { visible: root.showEq; foreground: root.bar.foreground }
+
+            Column {
+              visible: root.showEq
+              width: parent.width
+              spacing: Style.space(6)
+
+              // Title, live readout, reset and the equalizer's own switch.
+              CursorSurface {
+                id: eqHeader
+                width: parent.width
+                implicitHeight: eqHeaderRow.implicitHeight + Style.space(6)
+                hasCursor: root.cursorActive && root.section === "eq" && root.eqBand < 0
+                foreground: root.bar.foreground
+                onHasCursorChanged: if (hasCursor) root.reveal(eqHeader)
+
+                Item {
+                  id: eqHeaderRow
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.leftMargin: Style.space(4)
+                  anchors.rightMargin: Style.space(4)
+                  implicitHeight: Math.max(eqTitle.implicitHeight, eqSwitch.implicitHeight)
+
+                  PanelSectionHeader {
+                    id: eqTitle
+                    text: strings.t("equalizer")
+                    foreground: root.bar.foreground
+                    fontFamily: root.bar.fontFamily
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                  PlainText {
+                    visible: root.shownBands.length > 0
+                    text: curve.activeBand
+                      ? strings.t("eqReadout").arg(Model.formatFrequencyUnit(curve.activeBand.frequency, Commons.I18n.formatNumber))
+                          .arg(Model.formatGain(curve.activeBand.gain, Commons.I18n.formatNumber))
+                      : strings.t("eqHelp")
+                    color: root.dim
+                    font.pixelSize: Style.font.caption
+                    horizontalAlignment: Text.AlignRight
+                    elide: Text.ElideRight
+                    anchors.left: eqTitle.right
+                    anchors.leftMargin: Style.space(8)
+                    anchors.right: resetButton.left
+                    anchors.rightMargin: Style.space(4)
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                  PanelActionButton {
+                    id: resetButton
+                    visible: root.shownBands.length > 0
+                    iconText: "\u{F099B}"
+                    tooltipText: strings.t("resetEq")
+                    foreground: root.bar.foreground
+                    fontFamily: root.bar.fontFamily
+                    anchors.right: eqSwitch.left
+                    anchors.rightMargin: Style.space(6)
+                    anchors.verticalCenter: parent.verticalCenter
+                    onClicked: root.resetEq()
+                  }
+                  ToggleSwitch {
+                    id: eqSwitch
+                    visible: root.eqEffect !== null
+                    checked: root.eqEffect !== null && root.eqEffect.enabled
+                    busy: root.busy
+                    foreground: root.bar.foreground
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    onToggled: root.toggleEffect(root.eqEffect)
+                  }
+                }
+              }
+
+              Row {
+                visible: root.bypass && root.shownBands.length > 0
+                spacing: Style.space(8)
+                PlainText {
+                  text: strings.t("bypassNotice")
+                  color: root.dim
+                  font.pixelSize: Style.font.caption
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+                Button {
+                  text: strings.t("turnOn")
                   bordered: true
                   foreground: root.bar.foreground
                   fontFamily: root.bar.fontFamily
                   fontSize: Style.font.caption
-                  onClicked: root.applyShape(modelData)
+                  anchors.verticalCenter: parent.verticalCenter
+                  onClicked: root.toggleBypass()
                 }
+              }
+
+              EqCurve {
+                id: curve
+                visible: root.shownBands.length > 0
+                width: parent.width
+                height: Style.space(120)
+                bands: root.shownBands
+                muted: !root.eqAudible
+                cursorIndex: root.section === "eq" ? root.eqBand : -1
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                onEdited: function(next) { root.setBands(next) }
+              }
+
+              PlainText {
+                visible: root.hasEqualizer && root.shownBands.length === 0
+                text: strings.t("eqUnsupported")
+                color: root.dim
+                font.pixelSize: Style.font.bodySmall
+                width: parent.width
+                wrapMode: Text.Wrap
               }
               Button {
                 visible: !root.hasEqualizer && root.shownBands.length === 0
@@ -855,70 +1140,463 @@ Panel {
                 foreground: root.bar.foreground
                 fontFamily: root.bar.fontFamily
                 fontSize: Style.font.bodySmall
-                onClicked: root.applyShape("flat")
+                onClicked: root.addEqualizer()
               }
             }
-          }
 
-          // ---------- Effects chain ----------
-          Column {
-            visible: root.tabLoaded !== ""
-            opacity: root.bypass ? 0.55 : 1
-            width: parent.width
-            spacing: Style.space(6)
+            // ---------- AutoEQ headphone correction ----------
+            Column {
+              visible: root.showAutoeq
+              width: parent.width
+              spacing: Style.space(4)
 
-            PanelSectionHeader {
-              text: strings.t("effects")
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
-            }
-            PlainText {
-              visible: root.effects.length === 0
-              text: strings.t("noEffects")
-              opacity: 0.6
-              font.pixelSize: Style.font.bodySmall
-            }
-            Repeater {
-              model: root.effects
-              Item {
-                id: effectRow
-                required property var modelData
+              TextField {
+                id: searchField
                 width: parent.width
-                height: Math.max(effectName.implicitHeight, effectSwitch.implicitHeight)
+                placeholderText: strings.t("autoeqSearch")
+                foreground: root.bar.foreground
+                maximumLength: 100
+                leftPadding: Style.space(26)
+                onTextChanged: {
+                  root.autoeqQuery = text
+                  searchDebounce.restart()
+                }
+                onActiveFocusChanged: if (activeFocus) { root.cursorActive = true; root.section = "search"; root.index = 0 }
+                onAccepted: if (root.autoeqResults.length > 0) root.applyAutoeq(root.autoeqResults[0])
+                Keys.onDownPressed: {
+                  if (root.autoeqResults.length > 0) root.enterSection("results", false)
+                  else root.step(1)
+                }
+                Keys.onUpPressed: root.step(-1)
+                Keys.onEscapePressed: {
+                  if (text !== "") root.clearSearch()
+                  else root.focusPanel()
+                }
 
-                PlainText {
-                  id: effectName
-                  text: strings.t("effect." + effectRow.modelData.base, effectRow.modelData.label)
-                  font.pixelSize: Style.font.bodySmall
-                  opacity: effectRow.modelData.enabled ? 1 : 0.55
+                Text {
+                  textFormat: Text.PlainText
+                  text: "\u{F0349}"
+                  color: root.dim
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.body
                   anchors.left: parent.left
-                  anchors.right: effectSwitch.left
+                  anchors.leftMargin: Style.space(8)
                   anchors.verticalCenter: parent.verticalCenter
-                  elide: Text.ElideRight
+                }
+              }
+
+              PlainText {
+                visible: root.autoeqState !== ""
+                text: root.autoeqState === "loading" ? strings.t("autoeqLoading")
+                  : root.autoeqState === "offline" ? strings.t("autoeqOffline")
+                  : strings.t("autoeqNoMatch").arg(root.autoeqQuery.trim())
+                color: root.dim
+                font.pixelSize: Style.font.caption
+                width: parent.width
+                elide: Text.ElideRight
+              }
+
+              Repeater {
+                model: root.autoeqResults
+                ResultRow {}
+              }
+
+              PlainText {
+                visible: root.autoeqResults.length > 0 || root.autoeqState !== ""
+                text: strings.t("autoeqCredit")
+                color: root.dim
+                font.pixelSize: Style.font.caption
+                width: parent.width
+                wrapMode: Text.Wrap
+              }
+            }
+
+            // ---------- Effects chain ----------
+            Column {
+              visible: root.showEq && root.otherEffects.length > 0
+              width: parent.width
+              spacing: Style.space(2)
+
+              PanelSectionHeader {
+                text: strings.t("effects")
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+              }
+              Repeater {
+                model: root.otherEffects
+                EffectRow {}
+              }
+            }
+
+            // ---------- Auto-load on this device ----------
+            PanelSeparator { visible: root.showEq && root.device.name !== ""; foreground: root.bar.foreground }
+
+            CursorSurface {
+              id: autoloadRow
+              visible: root.showEq && root.device.name !== ""
+              width: parent.width
+              implicitHeight: autoloadContent.implicitHeight + Style.space(8)
+              hasCursor: root.hasCursor("autoload", 0)
+              foreground: root.bar.foreground
+              onHasCursorChanged: if (hasCursor) root.reveal(autoloadRow)
+
+              MouseArea {
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onContainsMouseChanged: if (containsMouse) root.hoverRow("autoload", 0)
+                onClicked: root.toggleAutoload()
+              }
+
+              Item {
+                id: autoloadContent
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(8)
+                anchors.rightMargin: Style.space(8)
+                implicitHeight: Math.max(autoloadLabels.implicitHeight, autoloadSwitch.implicitHeight)
+
+                Column {
+                  id: autoloadLabels
+                  anchors.left: parent.left
+                  anchors.right: autoloadSwitch.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(1)
+                  PlainText {
+                    text: strings.t("autoload")
+                    font.pixelSize: Style.font.bodySmall
+                    width: parent.width
+                    elide: Text.ElideRight
+                  }
+                  PlainText {
+                    text: root.device.description + (root.device.route ? " · " + root.device.route : "")
+                    color: root.dim
+                    font.pixelSize: Style.font.caption
+                    width: parent.width
+                    elide: Text.ElideRight
+                  }
                 }
                 ToggleSwitch {
-                  id: effectSwitch
-                  checked: effectRow.modelData.enabled
+                  id: autoloadSwitch
+                  checked: root.autoloadActive
                   busy: root.busy
                   foreground: root.bar.foreground
                   anchors.right: parent.right
                   anchors.verticalCenter: parent.verticalCenter
-                  onToggled: root.toggleEffect(effectRow.modelData)
+                  onToggled: root.toggleAutoload()
                 }
               }
             }
           }
         }
+      }
+    }
+  }
 
-        PlainText {
-          visible: root.error !== ""
-          text: strings.t("error").arg(root.error)
-          color: root.bar ? root.bar.urgent : Commons.Color.urgent
-          font.pixelSize: Style.font.caption
-          width: parent.width
-          wrapMode: Text.Wrap
+  // ---------- Rows ----------
+  component PresetRow: CursorSurface {
+    id: row
+    required property var modelData
+    required property int index
+    property Item list: null
+    property Flickable flick: null
+    readonly property string name: modelData
+    readonly property bool loaded: name === root.tabLoaded
+    readonly property bool favorite: root.favorites.indexOf(name) >= 0
+    readonly property bool hot: rowMouse.containsMouse || hasCursor
+    readonly property bool confirming: root.deleteTarget === name
+    readonly property bool renaming: root.renameTarget === name
+
+    width: list ? list.width : 0
+    // A fixed height keeps the list's five-row cap exact.
+    implicitHeight: Style.spacing.controlHeight
+    // While confirming, the row drops its cursor chrome for a soft alert
+    // tint, so no border sits beside the buttons.
+    hasCursor: !confirming && root.hasCursor("presets", index)
+    current: loaded && !confirming
+    foreground: root.bar.foreground
+    color: confirming ? Qt.rgba(root.bar.urgent.r, root.bar.urgent.g, root.bar.urgent.b, 0.12)
+      : (hasCursor ? fill : (current ? currentFill : "transparent"))
+    borderSpec: confirming ? Border.none()
+      : (hasCursor ? Border.controlSpec("hover-cursor", foreground, accent)
+        : (current ? Border.controlSpec("selected", foreground, accent) : Border.none()))
+    onHasCursorChanged: if (hasCursor && list && flick) {
+      var p = row.mapToItem(list, 0, 0)
+      if (p.y < flick.contentY) flick.contentY = p.y
+      else if (p.y + row.height > flick.contentY + flick.height) flick.contentY = p.y + row.height - flick.height
+      root.reveal(flick)
+    }
+
+    MouseArea {
+      id: rowMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onContainsMouseChanged: if (containsMouse && !row.confirming && !row.renaming) root.hoverRow("presets", row.index)
+      onClicked: if (!row.confirming && !row.renaming) root.loadPreset(row.name)
+      onDoubleClicked: if (!row.confirming) root.startRename(row.name)
+    }
+
+    // Inline rename: the name becomes an editable field in place.
+    TextField {
+      id: renameField
+      visible: row.renaming
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(4)
+      anchors.rightMargin: Style.space(4)
+      verticalPadding: Style.space(2)
+      foreground: root.bar.foreground
+      maximumLength: 100
+      onVisibleChanged: if (visible) { root.renameField = renameField; text = row.name; forceActiveFocus(); selectAll() }
+      onTextChanged: if (row.renaming) root.renameText = text
+      onAccepted: root.submitRename(text)
+      Keys.onEscapePressed: root.cancelRename()
+      // Clicking elsewhere ends the rename and keeps the new name; a name
+      // that cannot be saved just closes the field, so it never traps focus.
+      onActiveFocusChanged: if (!activeFocus && row.renaming) root.finishRename(text)
+    }
+    PlainText {
+      visible: row.renaming && renameField.text.trim() !== row.name && root.nameTaken(renameField.text)
+      text: strings.t("nameTaken")
+      color: root.bar.urgent
+      font.pixelSize: Style.font.caption
+      anchors.right: renameField.right
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+    }
+
+    Item {
+      id: rowContent
+      visible: !row.confirming && !row.renaming
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(8)
+      anchors.rightMargin: Style.space(4)
+      implicitHeight: Math.max(nameText.implicitHeight, trash.implicitHeight)
+
+      Text {
+        id: loadedGlyph
+        textFormat: Text.PlainText
+        text: row.loaded ? "\u{F0EA2}" : ""
+        width: Style.space(18)
+        color: Commons.Color.accent
+        font.family: root.bar.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+      }
+      PlainText {
+        id: nameText
+        text: row.name
+        font.pixelSize: Style.font.bodySmall
+        font.bold: row.loaded
+        elide: Text.ElideRight
+        anchors.left: loadedGlyph.right
+        anchors.right: linkGlyph.left
+        anchors.rightMargin: Style.space(4)
+        anchors.verticalCenter: parent.verticalCenter
+      }
+      Text {
+        id: linkGlyph
+        textFormat: Text.PlainText
+        visible: root.autoloadPreset === row.name
+        text: visible ? "\u{F0339}" : ""
+        color: root.dim
+        font.family: root.bar.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        anchors.right: star.left
+        anchors.rightMargin: Style.space(4)
+        anchors.verticalCenter: parent.verticalCenter
+      }
+      PanelActionButton {
+        id: star
+        visible: root.tab === "output" && (row.favorite || row.hot)
+        width: visible ? implicitWidth : 0
+        iconText: row.favorite ? "\u{F04CE}" : "\u{F04D2}"
+        tooltipText: strings.t("favorite")
+        foreground: row.favorite ? root.bar.foreground : root.dim
+        fontFamily: root.bar.fontFamily
+        anchors.right: trash.left
+        anchors.rightMargin: Style.space(2)
+        anchors.verticalCenter: parent.verticalCenter
+        onClicked: root.toggleFavorite(row.name)
+      }
+      PanelActionButton {
+        id: trash
+        visible: row.hot
+        width: visible ? implicitWidth : 0
+        iconText: "\u{F09E7}"
+        tooltipText: strings.t("deleteHint")
+        foreground: root.dim
+        hoverColor: root.bar.urgent
+        fontFamily: root.bar.fontFamily
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        onClicked: root.askDelete(row.name)
+      }
+    }
+
+    // Inline confirmation in place of the row; the destructive button last.
+    Item {
+      visible: row.confirming
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(8)
+      anchors.rightMargin: Style.space(8)
+      implicitHeight: Math.max(confirmText.implicitHeight, confirmButtons.implicitHeight)
+
+      PlainText {
+        id: confirmText
+        text: strings.t("deleteConfirm").arg(row.name)
+        font.pixelSize: Style.font.caption
+        elide: Text.ElideMiddle
+        anchors.left: parent.left
+        anchors.right: confirmButtons.left
+        anchors.rightMargin: Style.space(6)
+        anchors.verticalCenter: parent.verticalCenter
+      }
+      // Text actions without borders, sized to the row; the destructive one
+      // last and in the alert color.
+      Row {
+        id: confirmButtons
+        spacing: Style.space(12)
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        TextAction {
+          text: strings.t("cancel")
+          color: root.dim
+          onClicked: root.deleteTarget = ""
+        }
+        TextAction {
+          text: strings.t("delete")
+          color: root.bar.urgent
+          font.bold: true
+          onClicked: root.confirmDelete()
         }
       }
+    }
+  }
+
+  component ResultRow: CursorSurface {
+    id: result
+    required property var modelData
+    required property int index
+    readonly property string presetName: modelData.preset
+    readonly property bool have: root.presets.output.indexOf(presetName) >= 0
+    readonly property bool isLoaded: presetName === root.loadedOutput
+
+    width: parent ? parent.width : 0
+    implicitHeight: resultContent.implicitHeight + Style.space(8)
+    hasCursor: root.hasCursor("results", index)
+    current: isLoaded
+    foreground: root.bar.foreground
+    onHasCursorChanged: if (hasCursor) root.reveal(result)
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onContainsMouseChanged: if (containsMouse) root.hoverRow("results", result.index)
+      onClicked: root.applyAutoeq(result.modelData)
+    }
+
+    Item {
+      id: resultContent
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(8)
+      anchors.rightMargin: Style.space(8)
+      implicitHeight: resultName.implicitHeight
+
+      PlainText {
+        id: resultName
+        text: result.modelData.name
+        font.pixelSize: Style.font.bodySmall
+        elide: Text.ElideRight
+        anchors.left: parent.left
+        anchors.right: resultMeta.left
+        anchors.rightMargin: Style.space(8)
+        anchors.verticalCenter: parent.verticalCenter
+      }
+      PlainText {
+        id: resultMeta
+        readonly property string measuredBy: result.modelData.source + (result.modelData.rig ? " " + result.modelData.rig : "")
+        text: !result.have ? measuredBy
+          : strings.t(result.isLoaded ? "resultLoaded" : "resultLoad").arg(measuredBy)
+        color: root.dim
+        font.pixelSize: Style.font.caption
+        width: Math.min(implicitWidth, resultContent.width * 0.5)
+        elide: Text.ElideLeft
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+      }
+    }
+  }
+
+  component EffectRow: CursorSurface {
+    id: effect
+    required property var modelData
+    required property int index
+
+    width: parent ? parent.width : 0
+    implicitHeight: Math.max(effectName.implicitHeight, effectSwitch.implicitHeight) + Style.space(6)
+    hasCursor: root.hasCursor("effects", index)
+    foreground: root.bar.foreground
+    onHasCursorChanged: if (hasCursor) root.reveal(effect)
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onContainsMouseChanged: if (containsMouse) root.hoverRow("effects", effect.index)
+      onClicked: root.toggleEffect(effect.modelData)
+    }
+
+    PlainText {
+      id: effectName
+      text: strings.t("effect." + effect.modelData.base, effect.modelData.label)
+      color: effect.modelData.enabled ? root.bar.foreground : root.dim
+      font.pixelSize: Style.font.bodySmall
+      elide: Text.ElideRight
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(8)
+      anchors.right: effectSwitch.left
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+    }
+    ToggleSwitch {
+      id: effectSwitch
+      checked: effect.modelData.enabled
+      busy: root.busy
+      foreground: root.bar.foreground
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      onToggled: root.toggleEffect(effect.modelData)
+    }
+  }
+
+  component TextAction: Text {
+    id: action
+    signal clicked()
+    textFormat: Text.PlainText
+    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+    font.pixelSize: Style.font.caption
+    font.underline: actionMouse.containsMouse
+    MouseArea {
+      id: actionMouse
+      anchors.fill: parent
+      anchors.margins: -Style.space(4)
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: action.clicked()
     }
   }
 

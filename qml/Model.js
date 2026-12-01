@@ -168,38 +168,46 @@ function yToGain(y, height, range) {
 
 function roundGain(g) { return Math.round(g * 2) / 2 }
 
-// Approximate magnitude (dB) of a peaking band at frequency f: a Gaussian on
-// the log axis whose width follows Q. Good enough for a preview curve.
+// Magnitude (dB) of one band at frequency f: the exact response of the
+// biquad EasyEffects runs for it (RBJ Audio EQ Cookbook, as in its APO filter
+// mode), evaluated at 48 kHz. Pass and notch filters are not drawn.
+var SAMPLE_RATE = 48000
+
 function bandResponse(band, f) {
-  var octaves = Math.log(f / band.frequency) / Math.LN2
-  var width = 1 / Math.max(0.1, band.q)
-  return band.gain * Math.exp(-(octaves * octaves) / (2 * width * width * 0.5))
+  var type = String(band.type || "Bell")
+  var shelf = type === "Lo-shelf" || type === "Hi-shelf"
+  if (!shelf && type !== "Bell") return 0
+  var fs = SAMPLE_RATE
+  var f0 = clamp(band.frequency, 1, fs * 0.49)
+  var A = Math.pow(10, band.gain / 40)
+  var w0 = 2 * Math.PI * f0 / fs
+  var c = Math.cos(w0)
+  var alpha = Math.sin(w0) / (2 * Math.max(0.01, band.q))
+  var b0, b1, b2, a0, a1, a2
+  if (type === "Bell") {
+    b0 = 1 + alpha * A; b1 = -2 * c; b2 = 1 - alpha * A
+    a0 = 1 + alpha / A; a1 = -2 * c; a2 = 1 - alpha / A
+  } else {
+    var sq = 2 * Math.sqrt(A) * alpha
+    if (type === "Lo-shelf") {
+      b0 = A * ((A + 1) - (A - 1) * c + sq); b1 = 2 * A * ((A - 1) - (A + 1) * c); b2 = A * ((A + 1) - (A - 1) * c - sq)
+      a0 = (A + 1) + (A - 1) * c + sq; a1 = -2 * ((A - 1) + (A + 1) * c); a2 = (A + 1) + (A - 1) * c - sq
+    } else {
+      b0 = A * ((A + 1) + (A - 1) * c + sq); b1 = -2 * A * ((A - 1) + (A + 1) * c); b2 = A * ((A + 1) + (A - 1) * c - sq)
+      a0 = (A + 1) - (A - 1) * c + sq; a1 = 2 * ((A - 1) - (A + 1) * c); a2 = (A + 1) - (A - 1) * c - sq
+    }
+  }
+  var w = 2 * Math.PI * clamp(f, 1, fs * 0.49) / fs
+  var cw = Math.cos(w), sw = Math.sin(w), c2 = Math.cos(2 * w), s2 = Math.sin(2 * w)
+  var nr = b0 + b1 * cw + b2 * c2, ni = -(b1 * sw + b2 * s2)
+  var dr = a0 + a1 * cw + a2 * c2, di = -(a1 * sw + a2 * s2)
+  return 10 * Math.log10((nr * nr + ni * ni) / (dr * dr + di * di))
 }
 
 function responseAt(bands, f) {
   var sum = 0
   for (var i = 0; i < bands.length; i++) sum += bandResponse(bands[i], f)
   return sum
-}
-
-// Quick shapes, applied to the existing bands so frequencies and Q are kept.
-var SHAPES = ["flat", "bass", "vocal", "treble", "loudness"]
-
-function shapeGain(shape, freq) {
-  var oct = Math.log(freq / 1000) / Math.LN2 // octaves from 1 kHz
-  switch (shape) {
-    case "bass": return freq <= 250 ? 6 * clamp((Math.log(250 / freq) / Math.LN2) / 2 + 0.5, 0, 1) : 0
-    case "vocal": return 4 * Math.exp(-Math.pow(Math.log(freq / 2500) / Math.LN2, 2) / 1.5) - (freq < 150 ? 2 : 0)
-    case "treble": return freq >= 4000 ? 5 * clamp((Math.log(freq / 4000) / Math.LN2) / 2 + 0.5, 0, 1) : 0
-    case "loudness": return 5 * Math.exp(-Math.pow(oct + 3.5, 2) / 2) + 4 * Math.exp(-Math.pow(oct - 3.3, 2) / 2)
-    default: return 0
-  }
-}
-
-function applyShape(bands, shape) {
-  return bands.map(function(b) {
-    return { type: b.type, frequency: b.frequency, gain: roundGain(shapeGain(shape, b.frequency)), q: b.q }
-  })
 }
 
 // Ten-band default for presets that have no equalizer yet.
@@ -213,6 +221,16 @@ function formatFrequency(freq, formatNumber) {
   return freq >= 1000 ? fmt(freq / 1000, freq % 1000 === 0 ? 0 : 1) + "k" : fmt(Math.round(freq), 0)
 }
 
+// "125 Hz", "1 kHz", "12.5 kHz" for the EQ header readout.
+function formatFrequencyUnit(freq, formatNumber) {
+  var fmt = formatNumber || function(v, d) { return Number(v).toFixed(d || 0) }
+  if (freq >= 1000) {
+    var k = Math.round(freq / 100) / 10
+    return fmt(k, k % 1 === 0 ? 0 : 1) + " kHz"
+  }
+  return fmt(Math.round(freq), 0) + " Hz"
+}
+
 function formatGain(gain, formatNumber) {
   var fmt = formatNumber || function(v, d) { return Number(v).toFixed(d || 0) }
   var g = roundGain(gain)
@@ -224,9 +242,23 @@ if (typeof module !== "undefined") {
     parseJson: parseJson, parseStatus: parseStatus, parseList: parseList, parseError: parseError,
     cyclePreset: cyclePreset, readBands: readBands, hasEqualizer: hasEqualizer, readEffects: readEffects, effectLabel: effectLabel,
     freqToX: freqToX, xToFreq: xToFreq, gainToY: gainToY, yToGain: yToGain, roundGain: roundGain,
-    responseAt: responseAt, applyShape: applyShape, defaultBands: defaultBands, SHAPES: SHAPES,
+    responseAt: responseAt, defaultBands: defaultBands,
     formatFrequency: formatFrequency, formatGain: formatGain, cleanList: cleanList
   }
+}
+
+// AutoEQ search results, bounded and with every field a plain string.
+function parseAutoeq(text) {
+  var list = parseJson(text, [])
+  if (!Array.isArray(list)) return []
+  var out = []
+  for (var i = 0; i < list.length && out.length < 8; i++) {
+    var e = list[i]
+    if (!e || typeof e.path !== "string" || typeof e.name !== "string") continue
+    out.push({ name: cleanName(e.name), source: cleanName(e.source), rig: cleanName(e.rig),
+               preset: cleanName(e.preset), path: e.path.slice(0, 300) })
+  }
+  return out
 }
 
 // notify-send bodies may be rendered as markup by the notification daemon.
@@ -234,4 +266,8 @@ function escapeMarkup(text) {
   return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 }
 
-if (typeof module !== "undefined") module.exports.escapeMarkup = escapeMarkup
+if (typeof module !== "undefined") {
+  module.exports.escapeMarkup = escapeMarkup
+  module.exports.formatFrequencyUnit = formatFrequencyUnit
+  module.exports.parseAutoeq = parseAutoeq
+}
