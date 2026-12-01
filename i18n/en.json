@@ -63,5 +63,7 @@
   "noOutputPresets": "No output presets",
   "noInputPresets": "No input presets",
   "resultLoad": "%1 · Load",
-  "resultLoaded": "%1 · Loaded"
+  "resultLoaded": "%1 · Loaded",
+  "errTimeout": "EasyEffects did not answer in time; try again.",
+  "errOverflow": "Unexpectedly large output was ignored."
 }

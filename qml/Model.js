@@ -261,6 +261,47 @@ function parseAutoeq(text) {
   return out
 }
 
+// Deadline (seconds) and stdout cap (bytes) for each backend call, enforced
+// by bin/omafx-guard before anything reaches QML. Unknown calls get the
+// tightest budget.
+var KIB = 1024
+var CALL_LIMITS = {
+  quick: { seconds: 5, bytes: 64 * KIB },
+  list: { seconds: 5, bytes: 512 * KIB },
+  read: { seconds: 5, bytes: 1536 * KIB },
+  action: { seconds: 15, bytes: 1536 * KIB },
+  start: { seconds: 15, bytes: 64 * KIB },
+  search: { seconds: 45, bytes: 256 * KIB },
+  apply: { seconds: 45, bytes: 1536 * KIB },
+  chooser: { seconds: 610, bytes: 64 * KIB }
+}
+var ACTIONS = ["load", "bypass", "set-eq", "set-effect", "create", "save-as", "rename", "delete", "import"]
+
+function limitsFor(args) {
+  var a = Array.isArray(args) ? args : []
+  var cmd = String(a[0] || "")
+  if (cmd === "status") return CALL_LIMITS.quick
+  if (cmd === "list") return CALL_LIMITS.list
+  if (cmd === "read") return CALL_LIMITS.read
+  if (cmd === "start") return CALL_LIMITS.start
+  if (cmd === "device") return a[1] === "use" ? CALL_LIMITS.action : CALL_LIMITS.quick
+  if (cmd === "autoload") return a[1] === "list" ? CALL_LIMITS.quick : CALL_LIMITS.action
+  if (cmd === "autoeq") return a[1] === "apply" ? CALL_LIMITS.apply : CALL_LIMITS.search
+  if (cmd === "omarchy-file-select") return CALL_LIMITS.chooser
+  if (ACTIONS.indexOf(cmd) >= 0) return CALL_LIMITS.action
+  return CALL_LIMITS.quick
+}
+
+// What a guarded call's result means. The guard's own verdicts are told by
+// its stderr markers, so a command that exits 124 or 125 itself is still an
+// ordinary "error".
+function failureKind(code, err) {
+  var e = String(err || "")
+  if (e.indexOf("omafx-guard: timeout") >= 0) return "timeout"
+  if (e.indexOf("omafx-guard: overflow") >= 0) return "overflow"
+  return code === 0 ? "" : "error"
+}
+
 // notify-send bodies may be rendered as markup by the notification daemon.
 function escapeMarkup(text) {
   return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
@@ -269,5 +310,7 @@ function escapeMarkup(text) {
 if (typeof module !== "undefined") {
   module.exports.escapeMarkup = escapeMarkup
   module.exports.formatFrequencyUnit = formatFrequencyUnit
+  module.exports.limitsFor = limitsFor
+  module.exports.failureKind = failureKind
   module.exports.parseAutoeq = parseAutoeq
 }

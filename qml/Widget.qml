@@ -17,6 +17,12 @@ Panel {
   manageIpc: false
 
   readonly property string backend: decodeURIComponent(Qt.resolvedUrl("../bin/omafx").toString().replace(/^file:\/\//, ""))
+  // Every process the panel starts goes through the guard: a deadline and a
+  // hard stdout cap per call (Model.limitsFor), enforced before QML reads it.
+  readonly property string guard: decodeURIComponent(Qt.resolvedUrl("../bin/omafx-guard").toString().replace(/^file:\/\//, ""))
+  // Refresh calls still running, by resource; a tick skips those instead of
+  // piling up processes behind a slow or hung helper.
+  property var inflight: ({})
 
   // ---------- Settings ----------
   readonly property var favorites: Model.cleanList(setting("favorites", []))
@@ -32,7 +38,9 @@ Panel {
   property string loadedInput: ""
   property var presets: ({ output: [], input: [] })
   property bool busy: false
-  property string error: ""
+  property string error: ""      // the backend's own error text
+  property string errorKind: ""  // "timeout" | "overflow" from the guard, translated in the binding
+  property string errorSource: "" // "status" or "action": a later success only clears its own kind
   // Result of the last import or AutoEQ correction, kept as data and turned
   // into text in a binding so a language switch re-renders it.
   property var noticeData: null
@@ -139,25 +147,91 @@ Panel {
       property bool exitedDone: false
       property bool outDone: false
       property bool errDone: false
+      property bool done: false
       property int code: 0
-      function finish() {
-        if (!exitedDone || !outDone || !errDone) return
-        if (callback) callback(code, String(out.text || ""), String(err.text || ""))
-        proc.destroy()
+      property int deadlineMs: 5000
+      // Calls back exactly once and is always destroyed. A timeout, an
+      // overflow or a forced finish fails closed: the output is dropped, so
+      // callers keep their previous state.
+      function finish(force, verdict) {
+        if (done || (!force && (!exitedDone || !outDone || !errDone))) return
+        done = true
+        var errText = verdict ? verdict : String(err.text || "")
+        var kind = Model.failureKind(code, errText)
+        var failed = force || kind === "timeout" || kind === "overflow"
+        var resultCode = force && code === 0 ? -1 : code
+        try {
+          if (callback) callback(resultCode, failed ? "" : String(out.text || ""), errText.slice(0, 4200))
+        } finally {
+          if (running) running = false
+          proc.destroy()
+        }
       }
-      stdout: StdioCollector { id: out; waitForEnd: true; onStreamFinished: { proc.outDone = true; proc.finish() } }
-      stderr: StdioCollector { id: err; waitForEnd: true; onStreamFinished: { proc.errDone = true; proc.finish() } }
-      onExited: function(exitCode) { proc.code = exitCode; proc.exitedDone = true; proc.finish() }
+      stdout: StdioCollector { id: out; waitForEnd: true; onStreamFinished: { proc.outDone = true; proc.finish(false) } }
+      stderr: StdioCollector { id: err; waitForEnd: true; onStreamFinished: { proc.errDone = true; proc.finish(false) } }
+      onExited: function(exitCode) { proc.code = exitCode; proc.exitedDone = true; proc.finish(false) }
+      // Streams normally close with the process; never wait on them forever.
+      // (Process takes no child items, so the timer is held in a property.)
+      property Timer streamGrace: Timer {
+        interval: 2000
+        running: proc.exitedDone && !proc.done
+        onTriggered: proc.finish(true, "")
+      }
+      // A last resort on this side too: the guard's deadline plus margin.
+      property Timer watchdog: Timer {
+        interval: proc.deadlineMs + 6000
+        running: !proc.done
+        onTriggered: proc.finish(true, "omafx-guard: timeout")
+      }
     }
   }
 
   function run(args, callback) {
-    runCommand([root.backend].concat(args), callback)
+    runGuarded([root.backend].concat(args), Model.limitsFor(args), callback)
   }
 
   function runCommand(command, callback) {
-    var p = runnerComponent.createObject(root, { command: command, callback: callback || null })
-    p.running = true
+    runGuarded(command, Model.limitsFor(command), callback)
+  }
+
+  function runGuarded(command, limits, callback) {
+    var guarded = [root.guard, String(limits.seconds), String(limits.bytes)].concat(command)
+    var p = null
+    try {
+      p = runnerComponent.createObject(root, { command: guarded, callback: callback || null,
+                                                deadlineMs: limits.seconds * 1000 })
+      p.running = true
+    } catch (e) {
+      if (p) p.destroy()
+      if (callback) callback(-1, "", '{"error":"could not start the backend"}')
+    }
+  }
+
+  // Refresh one resource (key) at a time: skipped while its previous call
+  // still runs. The flag clears whatever the callback does.
+  function runIfIdle(key, args, callback) {
+    if (root.inflight[key]) return
+    root.inflight[key] = true
+    run(args, function(code, out, err) {
+      root.inflight[key] = false
+      callback(code, out, err)
+    })
+  }
+
+  // Records a failed call for the error line: the guard's verdicts by kind
+  // (translated in the binding), the backend's own message as text.
+  function setFailure(code, err, source) {
+    var kind = Model.failureKind(code, err)
+    root.errorSource = source || "action"
+    root.errorKind = kind === "timeout" || kind === "overflow" ? kind : ""
+    root.error = root.errorKind ? "" : (Model.parseError(err) || String(err || "").trim().slice(0, 200))
+  }
+
+  function clearFailure(source) {
+    if (source && root.errorSource !== source) return
+    root.error = ""
+    root.errorKind = ""
+    root.errorSource = ""
   }
 
   // Runs a state-changing command, then refreshes everything it may touch.
@@ -167,14 +241,17 @@ Panel {
     root.noticeData = null
     run(args, function(code, out, err) {
       root.busy = false
-      root.error = code === 0 ? "" : (Model.parseError(err) || err.trim().slice(0, 200))
+      if (code === 0) clearFailure(); else setFailure(code, err)
       if (after) after(code, out)
       refresh()
     })
   }
 
+  // Each resource keeps its last good state when a call fails or times out.
   function refresh() {
-    run(["status"], function(code, out) {
+    runIfIdle("status", ["status"], function(code, out, err) {
+      if (code !== 0) { if (root.opened) setFailure(code, err, "status"); return }
+      clearFailure("status")
       var s = Model.parseStatus(out)
       root.installed = s.installed
       root.running = s.running
@@ -185,13 +262,16 @@ Panel {
       if (root.opened) refreshPreset()
     })
     if (!root.opened) return
-    run(["list"], function(code, out) { root.presets = Model.parseList(out) })
-    run(["device", root.tab], function(code, out) {
+    runIfIdle("list", ["list"], function(code, out) { if (code === 0) root.presets = Model.parseList(out) })
+    var tab = root.tab
+    runIfIdle("device:" + tab, ["device", tab], function(code, out) {
+      if (code !== 0 || tab !== root.tab) return
       var d = Model.parseJson(out, {})
       root.device = { name: String(d.name || ""), description: String(d.description || ""),
                       route: String(d.route || ""), systemDefault: String(d.systemDefault || "") }
     })
-    run(["autoload", "list", root.tab], function(code, out) {
+    runIfIdle("autoload:" + tab, ["autoload", "list", tab], function(code, out) {
+      if (code !== 0 || tab !== root.tab) return
       var list = Model.parseJson(out, [])
       root.autoloadRules = Array.isArray(list) ? list.slice(0, 200) : []
     })
@@ -204,9 +284,10 @@ Panel {
       if (!name) root.presetData = null
       return
     }
-    run(["read", tab, name], function(code, out) {
-      if (name === root.tabLoaded && tab === root.tab && !root.pendingEdit)
-        root.presetData = code === 0 ? Model.parseJson(out, null) : null
+    runIfIdle("read:" + tab + ":" + name, ["read", tab, name], function(code, out, err) {
+      if (name !== root.tabLoaded || tab !== root.tab || root.pendingEdit) return
+      if (code === 0) root.presetData = Model.parseJson(out, null)
+      else if (Model.failureKind(code, err) === "error" && code > 0) root.presetData = null  // the preset is gone or broken
     })
   }
 
@@ -233,6 +314,7 @@ Panel {
     var pool = root.scrollAction === "All presets" ? [] : root.favorites
     // The list may be stale while the panel is closed; fetch it first.
     run(["list"], function(code, out) {
+      if (code !== 0) { root.cycling = false; return }  // keep the known list
       root.presets = Model.parseList(out)
       var target = Model.cyclePreset(root.presets.output, pool, root.cycleCurrent || root.loadedOutput, delta)
       if (!target) { root.cycling = false; return }
@@ -457,8 +539,10 @@ Panel {
     var q = root.autoeqQuery.trim()
     var seq = ++root.autoeqSeq
     if (q.length < 2) { root.autoeqResults = []; root.autoeqState = ""; return }
+    // One search at a time; a query typed meanwhile runs right after.
+    if (root.inflight.autoeq) { searchDebounce.restart(); return }
     root.autoeqState = "loading"
-    run(["autoeq", "search", q], function(code, out) {
+    runIfIdle("autoeq", ["autoeq", "search", q], function(code, out) {
       if (seq !== root.autoeqSeq) return  // a newer search is under way
       if (code !== 0) { root.autoeqResults = []; root.autoeqState = "offline"; return }
       root.autoeqResults = Model.parseAutoeq(out)
@@ -650,7 +734,7 @@ Panel {
       root.section = "presets"
       root.eqBand = -1
       root.noticeData = null
-      root.error = ""
+      clearFailure()
       resetModes()
       clearSearch()
       focusPanel()
@@ -794,8 +878,10 @@ Panel {
           }
 
           PlainText {
-            visible: root.error !== ""
-            text: strings.t("error").arg(root.error)
+            visible: root.error !== "" || root.errorKind !== ""
+            text: root.errorKind === "timeout" ? strings.t("errTimeout")
+              : root.errorKind === "overflow" ? strings.t("errOverflow")
+              : strings.t("error").arg(root.error)
             color: root.bar.urgent
             font.pixelSize: Style.font.caption
             width: parent.width
