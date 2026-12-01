@@ -13,8 +13,12 @@ PWMETA_BIN=${OMAFX_PWMETA:-pw-metadata}
 # OMAFX_TRASH=none disables the trash (tests); deletes then remove files.
 TRASH_BIN=${OMAFX_TRASH:-gio}
 DATA_DIR=${OMAFX_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/easyeffects}
+# EasyEffects' local server: unlike `easyeffects -l`, it loads a preset into
+# one pipeline only. OMAFX_EE_SOCKET=none forces the CLI (tests).
+EE_SOCKET=${OMAFX_EE_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/EasyEffectsServer}
 MAX_PRESET_BYTES=1048576
-MAX_NAME_LEN=128
+# The local server accepts preset names of 1 to 100 characters.
+MAX_NAME_LEN=100
 
 die() {
   jq -cn --arg e "$*" '{error: $e}' >&2
@@ -27,7 +31,7 @@ Usage: omafx <command> [args]
 
   status                         installed, running, bypass, loaded presets
   list                           output/input preset names
-  load <type> <name>             load a preset (type: output|input)
+  load <type> <name>             load a preset into one pipeline (type: output|input)
   bypass <on|off|toggle|status>  global bypass (on = effects disabled)
   read <type> <name>             print a preset's JSON
   set-eq <type> <name> <json>    replace equalizer bands; json: [{"frequency","gain","q"},...]
@@ -37,6 +41,8 @@ Usage: omafx <command> [args]
   create <type> <name>           new preset with a flat 10-band equalizer
   delete <type> <name>           move a preset (and its .bak) to the trash and
                                  drop the autoload rules that point at it
+  import <file>...               copy EasyEffects preset files in; the type comes
+                                 from the file, the name from its file name
   device <type>                  current default device (for autoload)
   autoload list <type>           autoload rules
   autoload set <type> <name>     autoload <name> on the current default device
@@ -49,13 +55,10 @@ check_type() {
   [[ ${1:-} == output || ${1:-} == input ]] || die "invalid type '${1:-}' (expected output or input)"
 }
 
-# easyeffects -l loads every pipeline that has the name, so a new preset may
-# not take a name the other pipeline already uses.
+# Output and input presets are separate, as in EasyEffects, so a name only
+# has to be free within its own pipeline.
 check_free_name() {
-  local type=$1 name=$2 other=input
-  [[ $type == input ]] && other=output
-  [[ ! -e $(preset_path "$type" "$name") ]] || die "preset already exists: $type/$name"
-  [[ ! -e $(preset_path "$other" "$name") ]] || die "an $other preset is already named '$name'"
+  [[ ! -e $(preset_path "$1" "$2") ]] || die "preset already exists: $1/$2"
 }
 
 # Preset names become file names and CLI arguments: refuse anything that
@@ -111,10 +114,30 @@ loaded_preset() {
   "$EE_BIN" -s 2>/dev/null | sed -n "s/^$1: *//p" | head -1
 }
 
+# Sends one command line to EasyEffects' local server. Values travel as argv,
+# never through a shell; the server answers nothing for load_preset.
+ee_socket_send() {
+  [[ $EE_SOCKET != none && -S $EE_SOCKET ]] || return 1
+  python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(2)
+s.connect(sys.argv[1])
+s.sendall(sys.argv[2].encode() + b"\n")
+s.close()
+' "$EE_SOCKET" "$1" 2>/dev/null
+}
+
+# Loads into the given pipeline only. The CLI fallback (no socket) loads the
+# name into every pipeline that has it.
+ee_load() {
+  ee_socket_send "load_preset:$1:$2" || "$EE_BIN" -l "$2" >/dev/null 2>&1
+}
+
 reload_if_active() {
   local type=$1 name=$2
   is_running || return 0
-  [[ $(loaded_preset "$type") == "$name" ]] && "$EE_BIN" -l "$name" >/dev/null 2>&1
+  [[ $(loaded_preset "$type") == "$name" ]] && ee_load "$type" "$name"
   return 0
 }
 
@@ -152,15 +175,18 @@ cmd_status() {
 cmd_list() {
   jq -cn --rawfile o <(list_names output) --rawfile i <(list_names input) \
     '{output: ($o | split("\n") | map(select(length > 0))),
-      input: ($i | split("\n") | map(select(length > 0)))}
-     | .shared = ([.output[]] - ([.output[]] - [.input[]]))'
+      input: ($i | split("\n") | map(select(length > 0)))}'
 }
 
 cmd_load() {
   check_type "${1:-}"; check_name "${2:-}"
   require_preset "$1" "$2" >/dev/null
   require_running
-  "$EE_BIN" -l "$2" >/dev/null 2>&1 || die "easyeffects failed to load '$2'"
+  ee_load "$1" "$2" || die "easyeffects failed to load '$2'"
+  # The server applies the preset asynchronously; give it a moment so the
+  # status below reports the new preset.
+  local _
+  for _ in 1 2 3 4 5; do [[ $(loaded_preset "$1") == "$2" ]] && break; sleep 0.1; done
   cmd_status
 }
 
@@ -275,6 +301,50 @@ cmd_create() {
                               "num-bands": 10, "split-channels": false, left: $bands, right: $bands}}}' \
     | atomic_write "$dst"
   cmd_list
+}
+
+# Imports EasyEffects preset files. Each file must hold exactly one pipeline
+# ("output" or "input") as an object; that decides where it goes. Names come
+# from the file name and never overwrite: a taken name gets " 2", " 3", ...
+# Convolver impulse files a preset names but this machine lacks are reported.
+cmd_import() {
+  (( $# > 0 )) || die "no file to import"
+  (( $# <= 50 )) || die "too many files"
+  local file type base name n results=() missing types=() i
+  # Validate every file before writing any, so a bad file imports nothing.
+  for file in "$@"; do
+    [[ -f $file ]] || die "not a file: $(basename -- "$file")"
+    (( $(stat -L -c %s -- "$file") <= MAX_PRESET_BYTES )) || die "file too large: $(basename -- "$file")"
+    type=$(jq -r 'if type == "object" and (keys | length) == 1 and (keys[0] == "output" or keys[0] == "input")
+                     and (.[keys[0]] | type) == "object" then keys[0] else empty end' <"$file" 2>/dev/null || true)
+    [[ -n $type ]] || die "not an Easy Effects preset: $(basename -- "$file")"
+    types+=("$type")
+  done
+  for i in "${!types[@]}"; do
+    file=${*:i+1:1} type=${types[i]}
+    base=$(basename -- "$file")
+    base=${base%.json}
+    base=${base//[[:cntrl:]]/}
+    base=${base//\\/_}
+    base=${base#"${base%%[!.-]*}"}
+    base=${base:0:90}
+    [[ -n $base ]] || base="Imported"
+    name=$base n=1
+    while [[ -e $(preset_path "$type" "$name") ]]; do
+      n=$((n + 1)); name="$base $n"
+    done
+    check_name "$name"
+    mkdir -p "$DATA_DIR/$type"
+    jq . <"$file" | atomic_write "$(preset_path "$type" "$name")"
+    missing=$(jq -r --arg t "$type" '
+        [.[$t] | to_entries[] | select(.key | startswith("convolver#")) | .value["kernel-name"] // empty
+         | select(type == "string" and length > 0)] | unique | .[]' <"$file" \
+      | while IFS= read -r k; do
+          [[ $k == */* || -e $DATA_DIR/irs/$k.irs || -e $DATA_DIR/irs/$k ]] || printf '%s\n' "$k"
+        done | jq -R . | jq -cs .)
+    results+=("$(jq -cn --arg t "$type" --arg n "$name" --argjson m "$missing" '{type: $t, name: $n, missingImpulses: $m}')")
+  done
+  printf '%s\n' "${results[@]}" | jq -cs --argjson list "$(cmd_list)" '{imported: ., list: $list}'
 }
 
 # Moves to the desktop trash so a mistaken delete can be undone. Files are
@@ -393,6 +463,7 @@ main() {
     save-as) cmd_save_as "$@" ;;
     create) cmd_create "$@" ;;
     delete) cmd_delete "$@" ;;
+    import) cmd_import "$@" ;;
     device) cmd_device "$@" ;;
     autoload) cmd_autoload "$@" ;;
     start) cmd_start ;;

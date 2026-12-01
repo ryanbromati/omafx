@@ -10,18 +10,17 @@ setup() {
   export OMAFX_PACTL="$BATS_TEST_DIRNAME/stubs/pactl"
   export OMAFX_PWMETA="$BATS_TEST_DIRNAME/stubs/pw-metadata"
   export OMAFX_TRASH=none
+  export OMAFX_EE_SOCKET=none
   export OMAFX_ASSUME_RUNNING=1
   cp -r "$BATS_TEST_DIRNAME/fixtures" "$OMAFX_DATA_DIR"
   printf 'bypass=2\n' > "$OMAFX_STUB_STATE"
   omafx() { "$ROOT/bin/omafx" "$@"; }
 }
 
-@test "list returns both pipelines and names shared by them" {
+@test "list returns both pipelines" {
   run omafx list
   [ "$status" -eq 0 ]
-  [ "$(jq -c .output <<<"$output")" = '["<img src=x>","Music"]' ]
-  [ "$(jq -c .input <<<"$output")" = '["Music","Voice"]' ]
-  [ "$(jq -c .shared <<<"$output")" = '["Music"]' ]
+  [ "$(jq -c . <<<"$output")" = '{"output":["<img src=x>","Music"],"input":["Music","Voice"]}' ]
 }
 
 @test "list ignores .bak files and symlinks" {
@@ -205,10 +204,12 @@ setup() {
   [ "$status" -ne 0 ]
 }
 
-@test "create and save-as refuse a name used by the other pipeline" {
+@test "output and input presets may share a name; the same pipeline may not" {
   run omafx create input "<img src=x>"
-  [ "$status" -ne 0 ]
+  [ "$status" -eq 0 ]
   run omafx save-as output Music Voice
+  [ "$status" -eq 0 ]
+  run omafx create output Music
   [ "$status" -ne 0 ]
 }
 
@@ -277,4 +278,101 @@ STUB
   [ "$status" -ne 0 ]
   [ "$(jq -r .error <<<"$stderr")" = "could not move to the trash: Voice.json" ]
   [ -f "$OMAFX_DATA_DIR/input/Voice.json" ]
+}
+
+# A stand-in for EasyEffects' local server that records each command line.
+start_fake_server() {
+  export OMAFX_EE_SOCKET="$BATS_TEST_TMPDIR/ee.sock"
+  python3 -I -c '
+import socket, sys, os
+srv = socket.socket(socket.AF_UNIX); srv.bind(sys.argv[1]); srv.listen(5)
+open(sys.argv[3], "w").close()
+while True:
+    c, _ = srv.accept()
+    data = b""
+    while True:
+        chunk = c.recv(4096)
+        if not chunk: break
+        data += chunk
+    c.close()
+    with open(sys.argv[2], "a") as f: f.write(data.decode())
+' "$OMAFX_EE_SOCKET" "$BATS_TEST_TMPDIR/server.log" "$BATS_TEST_TMPDIR/server.ready" 3>&- &
+  SERVER_PID=$!
+  for _ in $(seq 50); do [ -S "$OMAFX_EE_SOCKET" ] && break; sleep 0.05; done
+}
+
+teardown() {
+  [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" 2>/dev/null || true
+}
+
+@test "load goes through the local server with the pipeline, not easyeffects -l" {
+  start_fake_server
+  run omafx load input Music
+  [ "$status" -eq 0 ]
+  sleep 0.2
+  [ "$(cat "$BATS_TEST_TMPDIR/server.log")" = "load_preset:input:Music" ]
+  ! grep -q "^-l " "$OMAFX_STUB_STATE.log" 2>/dev/null
+}
+
+@test "load falls back to easyeffects -l when the server is absent" {
+  run omafx load output Music
+  [ "$status" -eq 0 ]
+  grep -q "^-l Music" "$OMAFX_STUB_STATE.log"
+}
+
+@test "names longer than the server accepts are refused" {
+  run omafx create output "$(printf 'a%.0s' $(seq 101))"
+  [ "$status" -ne 0 ]
+}
+
+write_preset() { jq -n "$2" > "$BATS_TEST_TMPDIR/$1"; }
+
+@test "import copies presets into the pipeline named by the file" {
+  write_preset "Bass Head.json" '{output: {blocklist: [], plugins_order: []}}'
+  write_preset "Mic.json" '{input: {blocklist: [], plugins_order: []}}'
+  run omafx import "$BATS_TEST_TMPDIR/Bass Head.json" "$BATS_TEST_TMPDIR/Mic.json"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.imported[] | [.type, .name]]' <<<"$output")" = '[["output","Bass Head"],["input","Mic"]]' ]
+  [ -f "$OMAFX_DATA_DIR/output/Bass Head.json" ]
+  [ -f "$OMAFX_DATA_DIR/input/Mic.json" ]
+  [ "$(stat -c %a "$OMAFX_DATA_DIR/input/Mic.json")" = 644 ]
+}
+
+@test "import never overwrites: a taken name gets a number" {
+  write_preset "Music.json" '{output: {blocklist: [], plugins_order: []}}'
+  original=$(cat "$OMAFX_DATA_DIR/output/Music.json")
+  run omafx import "$BATS_TEST_TMPDIR/Music.json"
+  [ "$(jq -r '.imported[0].name' <<<"$output")" = "Music 2" ]
+  [ "$(cat "$OMAFX_DATA_DIR/output/Music.json")" = "$original" ]
+}
+
+@test "import rejects files that are not one Easy Effects preset, and imports nothing" {
+  write_preset "Good.json" '{output: {}}'
+  write_preset "Both.json" '{output: {}, input: {}}'
+  write_preset "Other.json" '{foo: 1}'
+  printf 'not json' > "$BATS_TEST_TMPDIR/Broken.json"
+  for bad in Both Other Broken; do
+    run omafx import "$BATS_TEST_TMPDIR/Good.json" "$BATS_TEST_TMPDIR/$bad.json"
+    [ "$status" -ne 0 ]
+  done
+  [ ! -e "$OMAFX_DATA_DIR/output/Good.json" ]
+  run omafx import "$BATS_TEST_TMPDIR/missing.json"
+  [ "$status" -ne 0 ]
+}
+
+@test "import makes odd file names safe" {
+  write_preset "-.hidden.json" '{output: {}}'
+  run omafx import "$BATS_TEST_TMPDIR/-.hidden.json"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.imported[0].name' <<<"$output")" = "hidden" ]
+}
+
+@test "import reports convolver impulses this machine lacks" {
+  mkdir -p "$OMAFX_DATA_DIR/irs"
+  touch "$OMAFX_DATA_DIR/irs/Have.irs"
+  write_preset "Room.json" '{output: {plugins_order: ["convolver#0", "convolver#1"],
+    "convolver#0": {"kernel-name": "Have"}, "convolver#1": {"kernel-name": "Lack"}}}'
+  run omafx import "$BATS_TEST_TMPDIR/Room.json"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.imported[0].missingImpulses' <<<"$output")" = '["Lack"]' ]
 }
