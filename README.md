@@ -1,59 +1,95 @@
-# Omafx
+<p align="center">
+  <img src="preview.png" alt="Omafx panel: the loaded AutoEQ headphone correction, its equalizer curve and the preset list" width="400">
+</p>
 
-[EasyEffects](https://github.com/wwmm/easyeffects) in the [Omarchy](https://omarchy.org) bar.
-Switch presets, bypass effects, shape the equalizer, toggle effects and link presets to
-devices without opening the EasyEffects window. Follows the active Omarchy theme and
-language live.
+<h1 align="center">Omafx</h1>
 
-![Omafx panel](preview.png)
+<p align="center">
+  <a href="https://github.com/wwmm/easyeffects">EasyEffects</a> in the <a href="https://omarchy.org">Omarchy</a> bar:
+  presets, bypass, an exact equalizer curve and one-click headphone correction from AutoEQ.
+</p>
 
-Requirements, design and roadmap: [docs/SPEC.md](docs/SPEC.md).
+## Why Omafx
+
+- **Correct your headphones in two keystrokes.** Type your model, pick a measurement, and Omafx builds
+  and loads an EasyEffects preset from [AutoEQ](https://github.com/jaakkopasanen/AutoEq)'s published
+  correction (filters and preamp, in EasyEffects' APO filter mode).
+- **An equalizer curve you can trust.** The curve is the real response of every band (bell and shelf
+  filters as EasyEffects runs them), with the handles sitting on the sound you hear. Drag a band, scroll
+  it in 0.5 dB steps, or edit it from the keyboard.
+- **Know where the sound goes.** The panel shows the device EasyEffects plays through, and notices when
+  the system default is set to EasyEffects' own virtual device.
+- **Never lose a preset.** Edits are atomic, the first one keeps the original as a backup, deletes go
+  to the trash, and nothing changes on your system unless you click it.
+- **Native to Omarchy.** Built from the shell's own components, it follows your theme live and works
+  entirely from the keyboard.
+
+## Screenshots
+
+| AutoEQ search | Delete and rename in place |
+|---|---|
+| <img src="docs/screenshots/autoeq-search.png" alt="AutoEQ search results for HD 600, by measurement source" width="360"> | <img src="docs/screenshots/delete-confirm.png" alt="Inline confirmation to move a preset to the trash" width="360"><br><img src="docs/screenshots/rename.png" alt="A preset name being edited in its row" width="360"> |
+
+<p align="center">
+  <img src="docs/screenshots/virtual-device.png" alt="Notice that the system output is EasyEffects' virtual device, with a button to use the real device" width="360">
+</p>
 
 ## Features
 
-- **Bar icon** showing whether effects are on, bypassed, or EasyEffects is stopped; tooltip with the
-  loaded output and input presets.
-- **The loaded preset up front**: the panel's title is the preset playing now, with the global
-  bypass switch beside it (also middle-click on the icon).
-- **Presets** for output and input, kept separate as in EasyEffects (an output and an input preset
-  may share a name): click to load, double-click to rename, star favorites, create a new preset,
-  save a copy, delete one from its row (it goes to the trash, with its backup and autoload rules), or
-  **import**
-  EasyEffects preset files. A link mark shows which preset this device auto-loads.
-- **Headphone correction (AutoEQ)**: search your headphone model and Omafx builds an output preset
-  from [AutoEQ](https://github.com/jaakkopasanen/AutoEq)'s published correction for it (filters and
-  preamp, in EasyEffects' APO filter mode) and loads it. The index (about 1 MB) is downloaded from
-  AutoEQ's GitHub repository when you first search and refreshed weekly; nothing else is fetched,
-  and only paths listed in that index are ever requested.
-- **Equalizer curve**: drag a band to change its gain, wheel over it for 0.5 dB steps,
-  double-click to reset it, or reset every band at once. The header shows the band under the
-  pointer ("125 Hz +3 dB"); the equalizer's switch sits beside its title, and the curve turns
-  quiet when edits would not be heard (equalizer off or effects bypassed). Shelves are drawn as
-  shelves. Presets without an equalizer get a 10-band one.
-- **Effects chain**: turn each other effect of the loaded preset on or off.
-- **Auto-load on this device**: link the loaded preset to the current headphones/speakers/mic using
-  EasyEffects' own autoload, so it switches by itself when the device changes.
+- **Bar icon** for effects on, bypassed, or EasyEffects stopped; the tooltip lists the loaded presets.
+  Middle-click toggles bypass, right-click opens EasyEffects, the wheel steps through output presets
+  (favorites first).
+- **Presets** for output and input, kept separate as in EasyEffects: load, star, create, save a copy,
+  rename in place (double-click or `r`), delete from the row (to the trash, with its backup and
+  autoload rules), or import EasyEffects preset files. A link mark shows the preset this device
+  auto-loads.
+- **Headphone correction (AutoEQ)** with results ranked by trusted measurement sources; applying the
+  same correction again loads it instead of duplicating it.
+- **Equalizer** with live readout ("125 Hz +3 dB"), reset to flat, its own on/off switch, and a quiet
+  curve when edits would not be heard.
+- **Effects chain**: turn each effect of the loaded preset on or off.
+- **Auto-load on this device**, using EasyEffects' own autoload, so presets follow your headphones,
+  speakers or microphone.
 - **Start EasyEffects** in the background from the panel when it is not running.
-- Keybindings through IPC; English interface.
+- **Keybindings** through IPC.
 
 ## Requirements
 
-- Omarchy 4.5 or newer
-- EasyEffects 8 (`omarchy pkg add easyeffects`)
-- `jq` and `pactl` (both present on a stock Omarchy install)
+- Omarchy 4.5 or newer.
+- EasyEffects 8: install the `easyeffects` package (Omarchy menu: Install › Package).
+- Tools Omafx calls, all present on a standard Omarchy install: `jq`, `curl`, `python3`, PipeWire's
+  `pactl`, `pw-link` and `pw-metadata`, `gio` (GLib), `notify-send` (libnotify) and Omarchy's
+  `omarchy-file-select`.
+
+### Network access
+
+The only network access is the AutoEQ search. When you search, Omafx downloads AutoEQ's index (about
+1 MB) and, when you pick a result, that headphone's correction file, both over HTTPS from
+`raw.githubusercontent.com/jaakkopasanen/AutoEq` only, with timeouts, size limits and no redirects. Only
+paths listed in that index are ever requested. The index is cached for a week in `~/.cache/omafx`.
+Nothing is sent anywhere else, and nothing runs in the background.
+
+### What Omafx changes on your system
+
+- EasyEffects presets in `~/.local/share/easyeffects/{output,input}`: only when you edit, create,
+  rename, import or delete one. The first edit of a preset keeps the original next to it as
+  `<name>.json.bak`.
+- EasyEffects autoload rules in `~/.local/share/easyeffects/autoload/`: only when you switch
+  "Auto-load on this device".
+- The system default audio device: only when you click the "Use <device>" button.
+- Your favorites and widget settings, stored by Omarchy in `~/.config/omarchy/shell.json`.
 
 ## How EasyEffects routes audio
 
 You do not pick EasyEffects as your output. Keep your **real** devices (headphones, speakers,
-microphone) as the system output and input in Omarchy's Audio panel. While EasyEffects runs, it
-moves every app's sound through its effects by itself and plays the result on the system output;
-switch the system output and it follows.
+microphone) as the system output and input in Omarchy's Audio panel. While EasyEffects runs, it moves
+every app's sound through its effects by itself and plays the result on the system output; switch the
+system output and it follows.
 
-Easy Effects Sink and Easy Effects Source, which also show up in the Audio panel, are its internal
-virtual devices. Selecting them as the system default still works (EasyEffects keeps playing to
-the last real device), but the Audio panel's volume then drives the virtual device and hides where
-the sound really goes. Omafx shows the real device ("Playing through …") and, when the system
-default is a virtual one, offers a button to switch back to the real device.
+Easy Effects Sink and Easy Effects Source, which also appear in the Audio panel, are its internal
+virtual devices. Choosing them as the system default still works, but the Audio panel's volume then
+drives the virtual device and hides where the sound really goes. Omafx shows the real device
+("Playing through …") and offers a button to switch back to it.
 
 ## Install
 
@@ -61,19 +97,30 @@ default is a virtual one, offers a button to switch back to the real device.
 omarchy plugin add https://github.com/ryanbromati/omafx --enable
 ```
 
-Or open the Plugin Manager in the bar and add the URL there. Settings (wheel behaviour,
-notifications, preset name in the bar) are in the widget's settings in Omarchy.
+Or add the URL from the Plugin Manager in the bar. Settings (wheel behaviour, notifications, preset
+name in the bar) are in the widget's settings in Omarchy.
 
-## Usage
+## Update
 
-| Action | Result |
-|---|---|
-| Click | Open the panel |
-| Middle-click | Toggle bypass |
-| Right-click | Open the EasyEffects window |
-| Wheel | Next / previous output preset (favorites first) |
+```bash
+omarchy plugin update io.github.ryanbromati.omafx
+```
 
-In the panel, one cursor walks presets → equalizer → search → effects → auto-load:
+Upgrading from 0.5 or earlier, when the plugin id was `ryanbromati.omafx`: remove the old one first
+(`omarchy plugin remove ryanbromati.omafx`), then install as above. Your presets are not affected.
+
+## Remove
+
+```bash
+omarchy plugin remove io.github.ryanbromati.omafx
+```
+
+This removes the widget and its settings. Your EasyEffects presets and autoload rules stay where they
+are, because they belong to EasyEffects. To also drop the cached AutoEQ index, delete `~/.cache/omafx`.
+
+## Keyboard
+
+In the panel, one cursor walks presets → equalizer → search → effects → auto-load.
 
 | Key | Action |
 |---|---|
@@ -83,7 +130,7 @@ In the panel, one cursor walks presets → equalizer → search → effects → 
 | `j` / `k` on a band | Gain −/+ 0.5 dB |
 | `0` on a band | Reset the band to 0 dB |
 | `/` | Search headphones (AutoEQ); `Enter` applies the first result, `Down` goes to the results, `Esc` clears |
-| `r` | Rename the preset under the cursor (`Enter` saves, `Esc` cancels); double-click does the same |
+| `r` | Rename the preset under the cursor (`Enter` or clicking elsewhere saves, `Esc` cancels) |
 | `f` | Star the preset under the cursor |
 | `Delete` / `x` | Delete the preset under the cursor (`Enter` confirms, `Esc` cancels) |
 | `b` | Toggle bypass |
@@ -92,58 +139,62 @@ In the panel, one cursor walks presets → equalizer → search → effects → 
 ### Keybindings
 
 ```bash
-omarchy-shell ryanbromati.omafx toggle        # open/close the panel
-omarchy-shell ryanbromati.omafx next          # next output preset
-omarchy-shell ryanbromati.omafx prev          # previous output preset
-omarchy-shell ryanbromati.omafx set "Music"   # load an output preset by name
-omarchy-shell ryanbromati.omafx bypassToggle  # effects on/off
+omarchy-shell io.github.ryanbromati.omafx toggle        # open/close the panel
+omarchy-shell io.github.ryanbromati.omafx next          # next output preset
+omarchy-shell io.github.ryanbromati.omafx prev          # previous output preset
+omarchy-shell io.github.ryanbromati.omafx set "Music"   # load an output preset by name
+omarchy-shell io.github.ryanbromati.omafx bypassToggle  # effects on/off
 ```
 
 In `~/.config/hypr/bindings.lua`:
 
 ```lua
-o.bind("SUPER + ALT + E", "EasyEffects bypass", "omarchy-shell ryanbromati.omafx bypassToggle")
-o.bind("SUPER + ALT + bracketright", "Next audio preset", "omarchy-shell ryanbromati.omafx next")
+o.bind("SUPER + ALT + E", "EasyEffects bypass", "omarchy-shell io.github.ryanbromati.omafx bypassToggle")
+o.bind("SUPER + ALT + bracketright", "Next audio preset", "omarchy-shell io.github.ryanbromati.omafx next")
 ```
 
 ## How it works
 
 `bin/omafx` wraps EasyEffects and its preset files and prints JSON; the QML widget only parses it.
-Presets are loaded through EasyEffects' local server (`$XDG_RUNTIME_DIR/EasyEffectsServer`), which
-takes the pipeline, so loading an output preset never touches the input one; the CLI is the fallback.
-Presets are listed from `~/.local/share/easyeffects/{output,input}`, so the list works even while
-EasyEffects is stopped. Equalizer and effect edits are written to the preset file atomically and the preset is reloaded
-when it is the active one. The first edit keeps the untouched preset as `<name>.json.bak`; later
-edits never overwrite that backup, so restoring it (`mv Music.json.bak Music.json`) always brings
-back the original. With split channels, the right channel keeps its own bands and moves by the
-same amount as the left.
+Presets load through EasyEffects' local server (`$XDG_RUNTIME_DIR/EasyEffectsServer`), which takes the
+pipeline, so loading an output preset never touches the input one; the EasyEffects command line is the
+fallback. Presets are listed from disk, so the list works even while EasyEffects is stopped.
+Requirements, design and roadmap: [docs/SPEC.md](docs/SPEC.md).
 
-Known limitations:
+### Known limitations
 
-- Only when the local server is unavailable, the CLI fallback (`easyeffects -l <name>`) loads both
-  pipelines if an output and an input preset share a name.
-- Imported presets that use convolver impulse files need those files in EasyEffects; the panel
-  lists the missing ones after an import.
-- The curve draws every band as a peaking (bell) filter, so shelves and pass filters are only
-  approximated; the values written to the preset are exact.
+- Only when the local server is unavailable, the command-line fallback loads both pipelines if an
+  output and an input preset share a name.
+- Imported presets that use convolver impulse files need those files in EasyEffects; the panel lists
+  the missing ones after an import.
+- The curve draws bell and shelf filters exactly; pass and notch filters are not drawn, though the
+  values written to the preset are exact.
 
 ## Development
 
+From a checkout of this repository:
+
 ```bash
-git clone git@github.com:ryanbromati/omafx.git ~/Projects/apps/omafx
-ln -sfn ~/Projects/apps/omafx ~/.config/omarchy/plugins/ryanbromati.omafx
-omarchy-shell shell rescanPlugins && omarchy plugin enable ryanbromati.omafx
+ln -sfn "$PWD" ~/.config/omarchy/plugins/io.github.ryanbromati.omafx
+omarchy-shell shell rescanPlugins && omarchy plugin enable io.github.ryanbromati.omafx
 
 mise install                 # bats + shellcheck
-bats test/                   # backend tests (stubbed EasyEffects and pactl)
+bats test/                   # backend tests (stubbed EasyEffects, PipeWire and AutoEQ)
 node --test test/*.test.js   # Model.js tests
 shellcheck bin/omafx
 omarchy plugin validate .
 ```
 
-Saving a QML file reloads the plugin in the running shell. Changes to `qml/Model.js` are cached
-by the QML engine: run `omarchy restart shell` to pick them up.
+Saving a QML file reloads the plugin in the running shell. Changes to `qml/Model.js` are cached by the
+QML engine: run `omarchy restart shell` to pick them up.
+
+## Credits
+
+- [EasyEffects](https://github.com/wwmm/easyeffects) by Wellington Wallace and contributors.
+- [AutoEQ](https://github.com/jaakkopasanen/AutoEq) by Jaakko Pasanen (MIT), and the measurements it
+  builds on from oratory1990, crinacle, Rtings, Innerfidelity and others.
+- [Omarchy](https://omarchy.org) and its shell components.
 
 ## License
 
-MIT
+[MIT](LICENSE)
