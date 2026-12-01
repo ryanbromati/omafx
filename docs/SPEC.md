@@ -4,7 +4,7 @@ Omafx puts EasyEffects in the Omarchy bar so audio presets, bypass, the equalize
 presets are one click away, without opening the EasyEffects window.
 
 - **Name:** Omafx (`oma` as in Omarchy's own tools + `fx` for effects)
-- **Plugin id:** `ryanbromati.omafx`
+- **Plugin id:** `io.github.ryanbromati.omafx`
 - **Targets:** Omarchy 4.5+, EasyEffects 8.x (tested with 8.3.0)
 
 ## Functional requirements

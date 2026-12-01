@@ -11,8 +11,8 @@ import "Model.js" as Model
 // bin/omafx, which prints JSON; this file keeps state and draws it.
 Panel {
   id: root
-  moduleName: "ryanbromati.omafx"
-  ipcTarget: "ryanbromati.omafx"
+  moduleName: "io.github.ryanbromati.omafx"
+  ipcTarget: "io.github.ryanbromati.omafx"
   // We own the IpcHandler so it can carry next/prev/set/bypass methods.
   manageIpc: false
 
@@ -618,9 +618,9 @@ Panel {
     else if (p.y + item.height > flick.contentY + flick.height) flick.contentY = p.y + item.height - flick.height
   }
 
-  // ---------- IPC: omarchy-shell ryanbromati.omafx <method> ----------
+  // ---------- IPC: omarchy-shell io.github.ryanbromati.omafx <method> ----------
   ShellIpc {
-    target: "ryanbromati.omafx"
+    target: "io.github.ryanbromati.omafx"
 
     function open(): void { root.open() }
     function close(): void { root.close() }

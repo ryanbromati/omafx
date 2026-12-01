@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "id": "ryanbromati.omafx",
+  "id": "io.github.ryanbromati.omafx",
   "name": "Omafx",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "author": "ryanbromati",
   "license": "MIT",
   "description": "EasyEffects in the Omarchy bar: switch presets, bypass effects, edit the equalizer, toggle effects and autoload presets per device",
