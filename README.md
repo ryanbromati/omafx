@@ -159,6 +159,10 @@ o.bind("SUPER + ALT + bracketright", "Next audio preset", "omarchy-shell io.gith
 Presets load through EasyEffects' local server (`$XDG_RUNTIME_DIR/EasyEffectsServer`), which takes the
 pipeline, so loading an output preset never touches the input one; the EasyEffects command line is the
 fallback. Presets are listed from disk, so the list works even while EasyEffects is stopped.
+Every process whose output the panel reads goes through `bin/omafx-guard`, which gives it a deadline
+and a hard output limit, so a stuck or noisy helper can never pile up processes or grow the shell's
+memory; a slow call is skipped on the next refresh instead of stacking up. The only other processes
+are fire-and-forget launches of the EasyEffects window and of a notification.
 Requirements, design and roadmap: [docs/SPEC.md](docs/SPEC.md).
 
 ### Known limitations
