@@ -13,12 +13,14 @@ Requirements, design and roadmap: [docs/SPEC.md](docs/SPEC.md).
 
 - **Bar icon** showing whether effects are on, bypassed, or EasyEffects is stopped; tooltip with the
   loaded output and input presets.
-- **Presets** for output and input: click to load, star favorites, create a new preset, save a copy,
-  or delete one (it goes to the trash, with its backup and autoload rules).
+- **Presets** for output and input, kept separate as in EasyEffects (an output and an input preset
+  may share a name): click to load, star favorites, create a new preset, save a copy, delete one (it
+  goes to the trash, with its backup and autoload rules), or **import** EasyEffects preset files.
 - **Global bypass** switch (also middle-click on the icon).
 - **Equalizer curve**: drag a band to change its gain, wheel over it for 0.5 dB steps, double-click
-  to reset it; quick shapes (Flat, Bass, Vocal, Treble, Loudness). Presets without an equalizer get
-  a 10-band one.
+  to reset it; quick shapes (Flat, Bass, Vocal, Treble, Loudness) set every band at once. The
+  equalizer's switch sits beside its title, and the curve dims with a hint whenever edits would not
+  be heard (equalizer off or effects bypassed). Presets without an equalizer get a 10-band one.
 - **Effects chain**: turn each effect of the loaded preset on or off.
 - **Autoload per device**: link the loaded preset to the current headphones/speakers/mic using
   EasyEffects' own autoload, so it switches by itself when the device changes.
@@ -72,7 +74,9 @@ o.bind("SUPER + ALT + bracketright", "Next audio preset", "omarchy-shell ryanbro
 
 ## How it works
 
-`bin/omafx` wraps the EasyEffects CLI and preset files and prints JSON; the QML widget only parses it.
+`bin/omafx` wraps EasyEffects and its preset files and prints JSON; the QML widget only parses it.
+Presets are loaded through EasyEffects' local server (`$XDG_RUNTIME_DIR/EasyEffectsServer`), which
+takes the pipeline, so loading an output preset never touches the input one; the CLI is the fallback.
 Presets are listed from `~/.local/share/easyeffects/{output,input}`, so the list works even while
 EasyEffects is stopped. Equalizer and effect edits are written to the preset file atomically and the preset is reloaded
 when it is the active one. The first edit keeps the untouched preset as `<name>.json.bak`; later
@@ -82,8 +86,10 @@ same amount as the left.
 
 Known limitations:
 
-- `easyeffects -l <name>` loads both pipelines when an output and an input preset share a name.
-  The panel warns when that is the case.
+- Only when the local server is unavailable, the CLI fallback (`easyeffects -l <name>`) loads both
+  pipelines if an output and an input preset share a name.
+- Imported presets that use convolver impulse files need those files in EasyEffects; the panel
+  lists the missing ones after an import.
 - The curve draws every band as a peaking (bell) filter, so shelves and pass filters are only
   approximated; the values written to the preset are exact.
 

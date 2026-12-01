@@ -24,6 +24,9 @@ presets are one click away, without opening the EasyEffects window.
 | FR11 | Settings: wheel behaviour, notifications, preset name in the bar (Omarchy's settings UI from the manifest schema); favorites from the panel | Done |
 | FR12 | IPC for keybindings: `toggle`, `next`, `prev`, `set <name>`, `bypassToggle` | Done |
 | FR13 | Create a preset and "Save as" a copy from the panel | Done |
+| FR15 | Import EasyEffects preset files through the desktop file chooser; the pipeline comes from the file, names never overwrite, missing convolver impulses are reported | Done |
+| FR16 | Output and input presets are independent, as in EasyEffects: the same name may exist in both, and loading one never loads the other | Done |
+| FR17 | The equalizer shows its own on/off switch, and the curve and quick shapes dim with a hint when edits would not be heard (equalizer off or effects bypassed) | Done |
 | FR14 | Delete a preset with inline confirmation (button, `Delete`/`x`); moves it and its `.bak` to the trash, drops its autoload rules and favorite | Done |
 
 ## Non-functional requirements
@@ -70,6 +73,7 @@ errors print `{"error": …}` on stderr with a non-zero exit.
 | `set-effect <type> <name> <id> on\|off` | enable or disable one effect |
 | `create <type> <name>` / `save-as <type> <src> <dst>` | new preset / copy |
 | `delete <type> <name>` | move preset and backup to the trash, remove its autoload rules |
+| `import <file>...` | copy preset files in, validated all-or-nothing; type from the file, unique names |
 | `device <type>` | current real device (node name, description, route) |
 | `autoload list\|set\|clear <type> [name]` | EasyEffects autoload files |
 | `start` | start EasyEffects in service mode |
@@ -79,6 +83,10 @@ errors print `{"error": …}` on stderr with a non-zero exit.
 - `-b 3` prints `1` when bypass is on (effects off) and `2` when effects are active.
 - `-s` prints the last loaded input and output presets; `-l <name>` loads a preset into every
   pipeline that has a preset with that name.
+- The local server `$XDG_RUNTIME_DIR/EasyEffectsServer` takes one command per line;
+  `load_preset:<input|output>:<name>` (name of 1 to 100 characters) loads into that pipeline only.
+  It also answers `get_property` / takes `set_property` for plugin values (e.g.
+  `equalizer:0:left:band0Gain`), which a later version can use for live EQ edits.
 - Rewriting a preset file and loading it again applies the new values.
 - Autoload files live in `~/.local/share/easyeffects/autoload/{output,input}/` and are named
   `<node name>:<route description>.json` with `/` replaced by `_`; the JSON holds `device`,
@@ -92,6 +100,7 @@ Released as 0.1.x with every requirement above. Ideas for later versions:
 
 - Per-application presets (Spotify → "Music", Discord → "Voice") from PipeWire stream names.
 - Live level meter in the panel.
+- Live EQ edits through the local server (`set_property`), without reloading the preset.
 - Edit band frequency and Q, not only gain; draw shelves and pass filters exactly.
 - A/B compare two presets while a key is held.
 - Import community headphone corrections (AutoEQ) with validation and no downloaded code.
