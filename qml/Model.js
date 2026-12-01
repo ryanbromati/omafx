@@ -43,7 +43,7 @@ function parseStatus(text) {
 
 function parseList(text) {
   var l = parseJson(text, {})
-  return { output: cleanList(l.output), input: cleanList(l.input), shared: cleanList(l.shared) }
+  return { output: cleanList(l.output), input: cleanList(l.input) }
 }
 
 function parseError(text) {

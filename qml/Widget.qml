@@ -29,9 +29,10 @@ Panel {
   property bool bypass: false
   property string loadedOutput: ""
   property string loadedInput: ""
-  property var presets: ({ output: [], input: [], shared: [] })
+  property var presets: ({ output: [], input: [] })
   property bool busy: false
   property string error: ""
+  property string notice: ""   // result of the last import
 
   // ---------- Panel state ----------
   property string tab: "output"
@@ -93,7 +94,11 @@ Panel {
   }
 
   function run(args, callback) {
-    var p = runnerComponent.createObject(root, { command: [root.backend].concat(args), callback: callback || null })
+    runCommand([root.backend].concat(args), callback)
+  }
+
+  function runCommand(command, callback) {
+    var p = runnerComponent.createObject(root, { command: command, callback: callback || null })
     p.running = true
   }
 
@@ -258,6 +263,34 @@ Panel {
     })
   }
 
+  // Opens the desktop file chooser, then copies the picked presets in. Each
+  // file says whether it is an output or an input preset.
+  function importPresets() {
+    root.notice = ""
+    root.resetModes()
+    runCommand(["omarchy-file-select", "--title", strings.t("importTitle"), "--multiple", "--extensions", "json"],
+               function(code, out) {
+      if (code !== 0) return  // nothing picked, or no chooser
+      var paths = String(out).split("\n").filter(function(p) { return p.length > 0 && p.length < 4096 }).slice(0, 50)
+      if (paths.length === 0) return
+      act(["import"].concat(paths), function(c, o) {
+        if (c !== 0) return
+        var result = Model.parseJson(o, {})
+        var imported = Array.isArray(result.imported) ? result.imported : []
+        if (imported.length === 0) return
+        var missing = []
+        for (var i = 0; i < imported.length; i++) {
+          var m = Array.isArray(imported[i].missingImpulses) ? imported[i].missingImpulses : []
+          for (var j = 0; j < m.length && missing.length < 10; j++) missing.push(Model.cleanName(m[j]))
+        }
+        var type = imported[0].type === "input" ? "input" : "output"
+        if (type !== root.tab) root.switchTab(type)
+        root.notice = strings.tn("imported", imported.length).arg(Commons.I18n.formatNumber(imported.length))
+          + (missing.length > 0 ? " " + strings.t("missingImpulses").arg(missing.join(", ")) : "")
+      })
+    })
+  }
+
   function notify(message) {
     if (!root.notifyOnChange || root.opened) return
     Quickshell.execDetached(["notify-send", "-a", "Omafx", "-t", "1500", "-h", "string:x-canonical-private-synchronous:omafx",
@@ -320,6 +353,20 @@ Panel {
   onTabLoadedChanged: {
     if (eqDebounce.running) flushBands()
     if (opened) refreshPreset()
+  }
+
+  // The preset's (first) equalizer in the chain, if it has one.
+  readonly property var eqEffect: {
+    for (var i = 0; i < effects.length; i++) if (effects[i].base === "equalizer") return effects[i]
+    return null
+  }
+  // Whether equalizer edits are heard right now.
+  readonly property bool eqAudible: running && !bypass && eqEffect !== null && eqEffect.enabled
+  readonly property string eqHint: {
+    if (shownBands.length === 0) return ""
+    if (bypass) return strings.t("bypassedHint")
+    if (eqEffect !== null && !eqEffect.enabled) return strings.t("eqOffHint")
+    return ""
   }
 
   // ---------- Bar icon ----------
@@ -573,17 +620,8 @@ Panel {
             }
           }
 
-          PlainText {
-            visible: root.tabLoaded !== "" && root.presets.shared.indexOf(root.tabLoaded) >= 0
-            text: strings.t("sharedName")
-            opacity: 0.6
-            font.pixelSize: Style.font.caption
-            width: parent.width
-            wrapMode: Text.Wrap
-          }
-
           // Create / save-as name prompt.
-          Row {
+          Flow {
             width: parent.width
             spacing: Style.space(6)
 
@@ -614,6 +652,16 @@ Panel {
               fontFamily: root.bar.fontFamily
               fontSize: Style.font.bodySmall
               onClicked: root.askDelete(root.tabLoaded)
+            }
+            Button {
+              visible: root.idle
+              text: strings.t("import")
+              iconText: "\u{F0552}"
+              tooltipText: strings.t("importHint")
+              foreground: root.bar.foreground
+              fontFamily: root.bar.fontFamily
+              fontSize: Style.font.bodySmall
+              onClicked: root.importPresets()
             }
             TextField {
               id: nameField
@@ -687,6 +735,15 @@ Panel {
             }
           }
 
+          PlainText {
+            visible: root.notice !== ""
+            text: root.notice
+            opacity: 0.7
+            font.pixelSize: Style.font.caption
+            width: parent.width
+            wrapMode: Text.Wrap
+          }
+
           // Autoload on the current device (EasyEffects' own autoload files).
           Toggle {
             visible: root.tabLoaded !== ""
@@ -710,14 +767,43 @@ Panel {
             width: parent.width
             spacing: Style.space(8)
 
-            PanelSectionHeader {
-              text: strings.t("equalizer")
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
+            // The equalizer's own on/off sits beside its title, so the curve
+            // never looks live while it is switched off.
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(eqHeader.implicitHeight, eqSwitch.implicitHeight)
+              PanelSectionHeader {
+                id: eqHeader
+                text: strings.t("equalizer")
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+              }
+              ToggleSwitch {
+                id: eqSwitch
+                visible: root.eqEffect !== null
+                checked: root.eqEffect !== null && root.eqEffect.enabled
+                busy: root.busy
+                foreground: root.bar.foreground
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                onToggled: root.toggleEffect(root.eqEffect)
+              }
+            }
+
+            PlainText {
+              visible: root.eqHint !== ""
+              text: root.eqHint
+              opacity: 0.7
+              font.pixelSize: Style.font.caption
+              width: parent.width
+              wrapMode: Text.Wrap
             }
 
             EqCurve {
               visible: root.shownBands.length > 0
+              opacity: root.eqAudible ? 1 : 0.45
               width: parent.width
               height: Style.space(150)
               bands: root.shownBands
@@ -735,15 +821,24 @@ Panel {
               wrapMode: Text.Wrap
             }
 
+            PlainText {
+              visible: root.shownBands.length > 0
+              text: strings.t("quickShapes")
+              opacity: 0.6
+              font.pixelSize: Style.font.caption
+            }
+
             Flow {
               width: parent.width
               spacing: Style.space(4)
+              opacity: root.eqAudible || root.shownBands.length === 0 ? 1 : 0.45
 
               Repeater {
                 model: Model.SHAPES
                 Button {
                   required property var modelData
                   text: strings.t("shape." + modelData)
+                  tooltipText: strings.t("shapeHint." + modelData)
                   visible: root.shownBands.length > 0
                   bordered: true
                   foreground: root.bar.foreground
@@ -768,6 +863,7 @@ Panel {
           // ---------- Effects chain ----------
           Column {
             visible: root.tabLoaded !== ""
+            opacity: root.bypass ? 0.55 : 1
             width: parent.width
             spacing: Style.space(6)
 

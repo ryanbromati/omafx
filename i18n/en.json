@@ -17,7 +17,6 @@
   "save": "Save",
   "cancel": "Cancel",
   "favorite": "Favorite (mouse wheel cycles favorites)",
-  "sharedName": "An input preset has the same name, Easy Effects loads both",
   "equalizer": "Equalizer",
   "addEqualizer": "Add equalizer",
   "effects": "Effects",
@@ -39,5 +38,21 @@
   "eqUnsupported": "This equalizer has gaps in its bands; edit it in Easy Effects.",
   "delete": "Delete",
   "deleteHint": "Move the preset to the trash (Delete or x on the list)",
-  "deleteConfirm": "Delete \"%1\"? It goes to the trash."
+  "deleteConfirm": "Delete \"%1\"? It goes to the trash.",
+  "import": "Import",
+  "importHint": "Copy Easy Effects preset files (.json) into Omafx",
+  "importTitle": "Import Easy Effects presets",
+  "imported": {
+    "one": "Imported %1 preset.",
+    "other": "Imported %1 presets."
+  },
+  "missingImpulses": "Missing impulse files: %1. Add them to Easy Effects (Convolver) for these presets to sound right.",
+  "quickShapes": "Quick shapes: set every band at once",
+  "shapeHint.flat": "All bands at 0 dB: no coloring",
+  "shapeHint.bass": "Up to +6 dB below about 250 Hz: more low end",
+  "shapeHint.vocal": "About +4 dB around 2.5 kHz, -2 dB below 150 Hz: clearer voices",
+  "shapeHint.treble": "Up to +5 dB above about 4 kHz: more brightness",
+  "shapeHint.loudness": "Lows and highs lifted (about +5 dB at 90 Hz, +4 dB at 10 kHz): fuller sound at low volume",
+  "eqOffHint": "The equalizer is off; changes will not be heard until you turn it on.",
+  "bypassedHint": "Effects are bypassed; turn them on at the top to hear changes."
 }
