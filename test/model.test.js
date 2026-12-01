@@ -141,3 +141,28 @@ test("every literal strings.t/tn key used in QML exists in en.json", () => {
   }
   assert.deepEqual(missing, [])
 })
+
+test("every backend call the panel makes has a finite deadline and cap", () => {
+  const calls = [["status"], ["list"], ["device", "output"], ["autoload", "list", "output"], ["read", "output", "x"],
+    ["load", "output", "x"], ["bypass", "toggle"], ["set-eq", "output", "x", "[]"], ["set-effect", "output", "x", "e#0", "on"],
+    ["create", "output", "x"], ["save-as", "output", "a", "b"], ["rename", "output", "a", "b"], ["delete", "output", "x"],
+    ["import", "/f.json"], ["device", "use", "output"], ["autoload", "set", "output", "x"], ["autoload", "clear", "output"],
+    ["start"], ["autoeq", "search", "hd"], ["autoeq", "apply", "p"], ["omarchy-file-select"]]
+  for (const c of calls) {
+    const l = M.limitsFor(c)
+    assert.ok(l.seconds >= 1 && l.seconds <= 610 && l.bytes >= 1024 && l.bytes <= 1536 * 1024, c.join(" "))
+  }
+  assert.equal(M.limitsFor(["status"]).seconds, 5)
+  assert.equal(M.limitsFor(["read", "output", "x"]).bytes, 1536 * 1024)
+  assert.deepEqual(M.limitsFor(["mystery"]), M.limitsFor(["status"]))
+  assert.deepEqual(M.limitsFor(null), M.limitsFor(["status"]))
+})
+
+test("failureKind reads the guard's markers, not bare exit codes", () => {
+  assert.equal(M.failureKind(0, ""), "")
+  assert.equal(M.failureKind(124, "omafx-guard: timeout\n{}"), "timeout")
+  assert.equal(M.failureKind(125, "omafx-guard: overflow\n{}"), "overflow")
+  assert.equal(M.failureKind(124, ""), "error")
+  assert.equal(M.failureKind(125, '{"error":"x"}'), "error")
+  assert.equal(M.failureKind(1, null), "error")
+})

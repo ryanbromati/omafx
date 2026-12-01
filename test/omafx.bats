@@ -503,3 +503,9 @@ write_preset() { jq -n "$2" > "$BATS_TEST_TMPDIR/$1"; }
   [ "$status" -ne 0 ]
   [ -f "$OMAFX_DATA_DIR/output/Music.json" ]
 }
+
+@test "status fails instead of reporting an empty state when EasyEffects does not answer" {
+  OMAFX_STUB_BYPASS=" " run --separate-stderr omafx status
+  [ "$status" -ne 0 ]
+  [ "$(jq -r .error <<<"$stderr")" = "EasyEffects is not answering" ]
+}
