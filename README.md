@@ -13,16 +13,25 @@ Requirements, design and roadmap: [docs/SPEC.md](docs/SPEC.md).
 
 - **Bar icon** showing whether effects are on, bypassed, or EasyEffects is stopped; tooltip with the
   loaded output and input presets.
+- **The loaded preset up front**: the panel's title is the preset playing now, with the global
+  bypass switch beside it (also middle-click on the icon).
 - **Presets** for output and input, kept separate as in EasyEffects (an output and an input preset
-  may share a name): click to load, star favorites, create a new preset, save a copy, delete one (it
-  goes to the trash, with its backup and autoload rules), or **import** EasyEffects preset files.
-- **Global bypass** switch (also middle-click on the icon).
-- **Equalizer curve**: drag a band to change its gain, wheel over it for 0.5 dB steps, double-click
-  to reset it; quick shapes (Flat, Bass, Vocal, Treble, Loudness) set every band at once. The
-  equalizer's switch sits beside its title, and the curve dims with a hint whenever edits would not
-  be heard (equalizer off or effects bypassed). Presets without an equalizer get a 10-band one.
-- **Effects chain**: turn each effect of the loaded preset on or off.
-- **Autoload per device**: link the loaded preset to the current headphones/speakers/mic using
+  may share a name): click to load, double-click to rename, star favorites, create a new preset,
+  save a copy, delete one from its row (it goes to the trash, with its backup and autoload rules), or
+  **import**
+  EasyEffects preset files. A link mark shows which preset this device auto-loads.
+- **Headphone correction (AutoEQ)**: search your headphone model and Omafx builds an output preset
+  from [AutoEQ](https://github.com/jaakkopasanen/AutoEq)'s published correction for it (filters and
+  preamp, in EasyEffects' APO filter mode) and loads it. The index (about 1 MB) is downloaded from
+  AutoEQ's GitHub repository when you first search and refreshed weekly; nothing else is fetched,
+  and only paths listed in that index are ever requested.
+- **Equalizer curve**: drag a band to change its gain, wheel over it for 0.5 dB steps,
+  double-click to reset it, or reset every band at once. The header shows the band under the
+  pointer ("125 Hz +3 dB"); the equalizer's switch sits beside its title, and the curve turns
+  quiet when edits would not be heard (equalizer off or effects bypassed). Shelves are drawn as
+  shelves. Presets without an equalizer get a 10-band one.
+- **Effects chain**: turn each other effect of the loaded preset on or off.
+- **Auto-load on this device**: link the loaded preset to the current headphones/speakers/mic using
   EasyEffects' own autoload, so it switches by itself when the device changes.
 - **Start EasyEffects** in the background from the panel when it is not running.
 - Keybindings through IPC; English interface.
@@ -32,6 +41,19 @@ Requirements, design and roadmap: [docs/SPEC.md](docs/SPEC.md).
 - Omarchy 4.5 or newer
 - EasyEffects 8 (`omarchy pkg add easyeffects`)
 - `jq` and `pactl` (both present on a stock Omarchy install)
+
+## How EasyEffects routes audio
+
+You do not pick EasyEffects as your output. Keep your **real** devices (headphones, speakers,
+microphone) as the system output and input in Omarchy's Audio panel. While EasyEffects runs, it
+moves every app's sound through its effects by itself and plays the result on the system output;
+switch the system output and it follows.
+
+Easy Effects Sink and Easy Effects Source, which also show up in the Audio panel, are its internal
+virtual devices. Selecting them as the system default still works (EasyEffects keeps playing to
+the last real device), but the Audio panel's volume then drives the virtual device and hides where
+the sound really goes. Omafx shows the real device ("Playing through …") and, when the system
+default is a virtual one, offers a button to switch back to the real device.
 
 ## Install
 
@@ -51,9 +73,21 @@ notifications, preset name in the bar) are in the widget's settings in Omarchy.
 | Right-click | Open the EasyEffects window |
 | Wheel | Next / previous output preset (favorites first) |
 
-In the panel: `j`/`k` or arrows move through presets, `Enter` loads, `h`/`l` switch Output/Input,
-`f` stars the preset under the cursor, `Delete` or `x` asks to delete it (`Enter` confirms, `Esc`
-cancels), `b` toggles bypass, `Esc` closes.
+In the panel, one cursor walks presets → equalizer → search → effects → auto-load:
+
+| Key | Action |
+|---|---|
+| `j` / `k` (arrows) | Move the cursor |
+| `h` / `l` | Switch Output/Input; on the equalizer, pick a band |
+| `Enter` / `Space` | Load the preset, apply the AutoEQ result, toggle the effect or auto-load; on the equalizer, start or stop editing bands |
+| `j` / `k` on a band | Gain −/+ 0.5 dB |
+| `0` on a band | Reset the band to 0 dB |
+| `/` | Search headphones (AutoEQ); `Enter` applies the first result, `Down` goes to the results, `Esc` clears |
+| `r` | Rename the preset under the cursor (`Enter` saves, `Esc` cancels); double-click does the same |
+| `f` | Star the preset under the cursor |
+| `Delete` / `x` | Delete the preset under the cursor (`Enter` confirms, `Esc` cancels) |
+| `b` | Toggle bypass |
+| `Esc` | Release the band, cancel, or close |
 
 ### Keybindings
 
